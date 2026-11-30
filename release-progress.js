@@ -45,6 +45,11 @@ export function createReleaseProgress({ now = Date.now } = {}) {
       // Production release IDs are random 128-bit hex identifiers, not request data.
       // Retain no raw result (which can include actor, worker tokens or bundle paths).
       if (success && typeof result?.jobId === 'string' && /^[a-f0-9]{32}$/.test(result.jobId)) record.jobId = result.jobId;
+      // Persist only the explicit client control-flow proof, never infer from
+      // stage/error text or retain error details across panel remounts.
+      if (!success && result?.code === 'RELEASE_NOT_SUBMITTED' && result.submissionAttempted === false) {
+        record.code = 'RELEASE_NOT_SUBMITTED'; record.submissionAttempted = false;
+      }
       const time = timestamp();
       record.completedStages.push({ stage: record.stage, durationMs: time - stageStartedAt });
       if (record.completedStages.length > 64) record.completedStages.shift();

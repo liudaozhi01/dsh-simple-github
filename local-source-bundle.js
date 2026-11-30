@@ -8,6 +8,14 @@ import { reportReleaseProgress } from './release-progress.js';
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const SHA = /^[a-f0-9]{40}$(?![\s\S])/i;
+const DOWNLOAD_ERRORS = Object.freeze({
+  GITHUB_SOURCE_DOWNLOAD_TIMEOUT: 'GitHub 源码包下载超时，请检查网络后重新检查发布。',
+  GITHUB_SOURCE_DOWNLOAD_NETWORK: 'GitHub 源码包下载失败，请检查网络连接和 GitHub 登录状态后重新检查发布。',
+  GITHUB_SOURCE_DOWNLOAD_SIZE: 'GitHub 源码包超过 256 MiB 限制，请缩小源码包后重新检查发布。',
+});
+function downloadError(code = 'GITHUB_SOURCE_DOWNLOAD_NETWORK') {
+  return Object.assign(new Error(DOWNLOAD_ERRORS[code]), { code, status: code === 'GITHUB_SOURCE_DOWNLOAD_TIMEOUT' ? 504 : 503 });
+}
 
 function metadata(input, withHead = false) {
   const keys = withHead ? ['repository', 'branch', 'head'] : ['repository', 'branch'];
@@ -44,20 +52,20 @@ async function downloadTarball({ args, env, handle, maxBytes, onProgress }) {
   const child = spawn('gh', args, { env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
   let size = 0, failure;
   const stop = error => { failure ||= error; child.kill('SIGKILL'); };
-  const timer = setTimeout(() => stop(new Error('GitHub source download timed out.')), 120000);
+  const timer = setTimeout(() => stop(downloadError('GITHUB_SOURCE_DOWNLOAD_TIMEOUT')), 120000);
   timer.unref();
   // Never retain or expose gh stderr (it can include authentication diagnostics).
   child.stderr.resume();
   const completion = new Promise((resolveResult, reject) => {
-    child.once('error', () => reject(new Error('Unable to start GitHub source download.')));
-    child.once('close', code => code === 0 && !failure ? resolveResult() : reject(failure || new Error('GitHub source download failed.')));
+    child.once('error', () => reject(downloadError()));
+    child.once('close', code => code === 0 && !failure ? resolveResult() : reject(failure || downloadError()));
   });
   // Attach rejection handling immediately while stdout is being consumed.
   void completion.catch(() => {});
   try {
     for await (const chunk of child.stdout) {
       size += chunk.length;
-      if (size > maxBytes) throw new Error('GitHub source archive exceeds 256 MiB.');
+      if (size > maxBytes) throw downloadError('GITHUB_SOURCE_DOWNLOAD_SIZE');
       let offset = 0;
       while (offset < chunk.length) {
         const written = await handle.write(chunk, offset, chunk.length - offset);
@@ -135,9 +143,14 @@ export function createLocalSourceBundle({ command = runCommand, baseDirectory = 
       try {
         await download({ args: ['api', `repos/${snapshot.repository}/tarball/${snapshot.head}`, '--hostname', 'github.com'],
           env: ghEnvironment(), handle, maxBytes: MAX_BYTES, onProgress });
-      } catch { throw new Error('GitHub source archive download failed (maximum 256 MiB).'); }
+      } catch (error) {
+        // Only constructor-trusted error codes select fixed messages; never echo
+        // stderr, URLs, tokens, local paths, or an injected downloader's message.
+        throw downloadError(Object.hasOwn(DOWNLOAD_ERRORS, error?.code) ? error.code : 'GITHUB_SOURCE_DOWNLOAD_NETWORK');
+      }
       await guard();
       const file = await lstat(path), stat = await handle.stat();
+      if (stat.size > MAX_BYTES) throw downloadError('GITHUB_SOURCE_DOWNLOAD_SIZE');
       if (!file.isFile() || file.isSymbolicLink() || file.dev !== fileIdentity.dev || file.ino !== fileIdentity.ino ||
           stat.size !== file.size || stat.size < 18 || stat.size > MAX_BYTES) throw new Error('Invalid or oversized GitHub source archive.');
       reportReleaseProgress(onProgress, 'source-hashing', { bytes: 0, totalBytes: stat.size });

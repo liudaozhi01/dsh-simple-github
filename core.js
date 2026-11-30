@@ -177,12 +177,12 @@ export function createService({ ghPath, env = process.env, command = runCommand,
     const safeGit = await isolatedCommands(directory);
     const changes = parseStatus((await safeGit(directory, ['status', '--porcelain=v1', '-z', '--untracked-files=all'])).stdout);
     const head = await out(directory, ['rev-parse', '--verify', 'HEAD']);
-    let branch = '', baseBranch = null, remote = '', repository = null, ahead = 0, behind = 0;
+    let branch = '', baseBranch = null, remote = '', repository = null, ahead = 0, behind = 0, comparisonKnown = false;
     try { branch = await out(directory, ['symbolic-ref', '--quiet', '--short', 'HEAD']); } catch {}
     try { baseBranch = (await out(directory, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])).replace(/^origin\//, ''); } catch {}
     try { remote = await out(directory, ['remote', 'get-url', 'origin']); repository = githubRemote(remote); } catch {}
-    try { const counts = (await out(directory, ['rev-list', '--left-right', '--count', 'HEAD...@{upstream}'])).split(/\s+/).map(Number); [ahead, behind] = counts; } catch {}
-    return { directory, branch, baseBranch, remote: redact(remote), repository, changes, ahead, behind, isClean: changes.length === 0, head, ...await fingerprint(directory, head, changes) };
+    try { const counts = (await safeGit(directory, ['rev-list', '--left-right', '--count', `HEAD...${trackingRef}`])).stdout.trim().split(/\s+/).map(Number); if (counts.length === 2 && counts.every(n => Number.isSafeInteger(n) && n >= 0)) { [ahead, behind] = counts; comparisonKnown = true; } } catch {}
+    return { directory, branch, baseBranch, remote: redact(remote), repository, changes, ahead, behind, comparisonKnown, comparisonBranch: branch === '' ? null : trackingRef, isClean: changes.length === 0, head, ...await fingerprint(directory, head, changes) };
   }
   async function locked(directory, fn) { directory = await root(directory); if (locks.has(directory)) throw new ApiError('Another operation is running in this repository', 409); locks.add(directory); try { return await fn(directory); } finally { locks.delete(directory); } }
   async function remoteContext(directory) {

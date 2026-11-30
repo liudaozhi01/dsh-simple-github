@@ -9,7 +9,19 @@ import { reportReleaseProgress } from './release-progress.js';
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?![\s\S])/;
 const SHA = /^[a-f0-9]{40}$(?![\s\S])/;
-const fail = (message, status = 400) => Object.assign(new Error(message), { status });
+const localFailures = new WeakSet();
+const fail = (message, status = 400) => {
+  const error = Object.assign(new Error(message), { status });
+  localFailures.add(error); return error;
+};
+const sourceDownloadMessages = Object.freeze({
+  GITHUB_SOURCE_DOWNLOAD_TIMEOUT: 'GitHub 源码包下载超时，请检查网络后重新检查发布。',
+  GITHUB_SOURCE_DOWNLOAD_NETWORK: 'GitHub 源码包下载失败，请检查网络连接和 GitHub 登录状态后重新检查发布。',
+  GITHUB_SOURCE_DOWNLOAD_SIZE: 'GitHub 源码包超过 256 MiB 限制，请缩小源码包后重新检查发布。',
+});
+function safePreparationMessage(error) {
+  return localFailures.has(error) ? error.message : Object.hasOwn(sourceDownloadMessages, error?.code) ? sourceDownloadMessages[error.code] : '本机发布准备失败，请检查源码和本机配置后重新检查发布。';
+}
 const releaseRefusals = new Map([
   ['State/config too large', '发布入口读取配置或状态文件超过容量限制，请管理员更新受控发布入口；请核对任务状态，不要重复提交发布。'],
   ['Release state too large', '发布入口读取配置或状态文件超过容量限制，请管理员更新受控发布入口；请核对任务状态，不要重复提交发布。'],
@@ -215,10 +227,14 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
     if (typeof user?.name !== 'string' || !user.name.trim() || (!team && environments.some(environment => !profile.allowedNames[environment].includes(user.name)))) throw fail('插件当前登录姓名不在发布授权名单', 403);
     ensure();
   }
-  async function call(action, body, bundle, onProgress) {
+  async function call(action, body, bundle, onProgress, beforeStart) {
     ensure();
     let response;
-    try { response = await run({ profile, action, body: structuredClone(body), ...(bundle ? { bundle } : {}), ...(onProgress ? { onProgress } : {}) }); }
+    try {
+      const request = { profile, action, body: structuredClone(body), ...(bundle ? { bundle } : {}), ...(onProgress ? { onProgress } : {}) };
+      if (action === 'start') beforeStart?.();
+      response = await run(request);
+    }
     catch (error) {
       const reason = knownReleaseRefusal(error?.message);
       throw fail(reason || '临时发布入口未明确响应；请查询状态，不要重复提交发布', reason ? refusalStatus(reason) : 503);
@@ -280,32 +296,51 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
       return remember(response, body.environment);
     },
     async start(input = {}, { onProgress } = {}) {
-      reportReleaseProgress(onProgress, 'authorizing');
-      const body = object(input, ['planId', 'confirmation', 'databaseRiskAccepted']); id(body.planId); ensure();
-      if (body.confirmation !== true || body.databaseRiskAccepted !== true) throw fail('必须明确确认发布及数据库风险');
-      // The remembered server plan determines authorization; browser cannot select it.
-      const current = await getUser(); ensure();
-      if (typeof current?.name !== 'string' || !current.name.trim() || (!team && !['dev', 'test'].some(environment => profile.allowedNames[environment].includes(current.name)))) throw fail('插件当前登录姓名不在发布授权名单', 403);
-      const plan = plans.get(body.planId);
-      if (!plan) throw fail('计划未在当前连接检查，请重新检查');
-      await owner([plan.environment]);
-      if (plan.expiresAt <= Date.now() / 1000) throw fail('计划已过期，请重新检查');
-      plans.delete(body.planId); // One use before source preparation/upload; never replay writes.
-      reportReleaseProgress(onProgress, 'preflight');
-      await preflight(plan.environment);
-      let bundle;
+      // Only this control-flow boundary establishes that no start transport ran.
+      // Progress stages (including cleanup) and remote error text are not evidence.
+      let submissionAttempted = false;
+      const beforeStart = () => { submissionAttempted = true; };
       try {
-        if (plan.environment === 'dev' && !plan.restore) {
-          if (!source) throw fail('未配置本地安全源码打包器', 503);
-          reportReleaseProgress(onProgress, 'source-preparing');
-          bundle = await source.prepare({ repository: profile.repository, branch: profile.branch, head: plan.head }, { onProgress });
-          const metadata = bundleInfo(bundle); ensure(); await owner([plan.environment]);
-          reportReleaseProgress(onProgress, 'upload-preparing');
-          return await call('start', body, metadata, onProgress);
+        reportReleaseProgress(onProgress, 'authorizing');
+        const body = object(input, ['planId', 'confirmation', 'databaseRiskAccepted']); id(body.planId); ensure();
+        if (body.confirmation !== true || body.databaseRiskAccepted !== true) throw fail('必须明确确认发布及数据库风险');
+        // The remembered server plan determines authorization; browser cannot select it.
+        const current = await getUser(); ensure();
+        if (typeof current?.name !== 'string' || !current.name.trim() || (!team && !['dev', 'test'].some(environment => profile.allowedNames[environment].includes(current.name)))) throw fail('插件当前登录姓名不在发布授权名单', 403);
+        const plan = plans.get(body.planId);
+        if (!plan) throw fail('计划未在当前连接检查，请重新检查');
+        // Reuse the just-read identity here; recheck after long source preparation.
+        if (!team && !profile.allowedNames[plan.environment].includes(current.name)) throw fail('插件当前登录姓名不在发布授权名单', 403);
+        if (plan.expiresAt <= Date.now() / 1000) throw fail('计划已过期，请重新检查');
+        plans.delete(body.planId); // One use before source preparation/upload; never replay writes.
+        reportReleaseProgress(onProgress, 'preflight');
+        await preflight(plan.environment);
+        let bundle;
+        try {
+          if (plan.environment === 'dev' && !plan.restore) {
+            if (!source) throw fail('未配置本地安全源码打包器', 503);
+            reportReleaseProgress(onProgress, 'source-preparing');
+            bundle = await source.prepare({ repository: profile.repository, branch: profile.branch, head: plan.head }, { onProgress });
+            const metadata = bundleInfo(bundle); ensure(); await owner([plan.environment]);
+            reportReleaseProgress(onProgress, 'upload-preparing');
+            return await call('start', body, metadata, onProgress, beforeStart);
+          }
+          reportReleaseProgress(onProgress, 'submitting');
+          return await call('start', body, undefined, onProgress, beforeStart);
+        } finally {
+          if (typeof bundle?.cleanup === 'function') {
+            reportReleaseProgress(onProgress, 'cleanup');
+            try { await bundle.cleanup(); }
+            catch { throw fail('本机源码包安全清理失败，请核对本机临时目录；如已提交发布，请查询任务状态，不要重复提交。', 503); }
+          }
         }
-        reportReleaseProgress(onProgress, 'submitting');
-        return await call('start', body, undefined, onProgress);
-      } finally { if (typeof bundle?.cleanup === 'function') { reportReleaseProgress(onProgress, 'cleanup'); await bundle.cleanup(); } }
+      } catch (error) {
+        if (submissionAttempted) throw error;
+        // Copy only bounded/sanitized presentation fields, never raw source errors
+        // (which can contain local paths, authentication diagnostics or causes).
+        const local = fail(knownReleaseRefusal(error?.message) || safePreparationMessage(error), [400, 403, 409, 503, 504].includes(error?.status) ? error.status : 503);
+        throw Object.assign(local, { code: 'RELEASE_NOT_SUBMITTED', submissionAttempted: false });
+      }
     },
     async overview() { return call('overview', {}); },
     async status(jobId) { if (jobId !== undefined) id(jobId); return call('status', jobId === undefined ? {} : { jobId }); },

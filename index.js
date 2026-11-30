@@ -76,7 +76,7 @@ export function apply(ctx, config = {}) {
           try {
             const result = await dockerRuntime.start(body, { onProgress });
             releaseProgress.finish(true, result); reply(200, result); return;
-          } catch (error) { releaseProgress.finish(false); throw error; }
+          } catch (error) { releaseProgress.finish(false, error); throw error; }
         }
         if (name === 'docker-status') {
           if (!body || ![Object.prototype,null].includes(Object.getPrototypeOf(body)) || Object.keys(body).some(key => key !== 'jobId') || (body.jobId !== undefined && (typeof body.jobId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(body.jobId) || /[\s\x00-\x1f\x7f]/.test(body.jobId)))) throw new ApiError('只允许 jobId 查询',400);
@@ -93,6 +93,6 @@ export function apply(ctx, config = {}) {
       if (['remote-dev-check','remote-dev-start'].includes(name)) throw new ApiError('旧本地构建上传链路已停用：远程部署仅允许 GitHub 远程 dev 提交', 409);
       if (name === 'error-notify') throw new ApiError('报错自动发送功能已移除，请在面板查看错误详情', 410);
       reply(200, name === 'docker-preview' ? await dockerPreview(body) : name === 'remote-dev-check' ? await nativeDev.check(body) : name === 'remote-dev-start' ? await nativeDev.start(body) : name === 'remote-dev-status' ? await nativeDev.status(body) : name === 'remote-deploy-notify' ? await remoteDeploy.notify(body) : name === 'environment-inspect' ? await environment.inspect() : name === 'environment-notify' ? await environment.notify(body) : name === 'update-check' ? await updater.check() : name === 'update-install' ? await updater.install(body) : name === 'choose-directory' ? await chooseDirectory() : name === 'notify-conflict' ? await notifier.notify(body) : await service.route(name, body, url.searchParams));
-    } catch (error) { reply(error instanceof ApiError ? error.status : [400,403,404,409,429,503,504].includes(error.status) ? error.status : 400, { ok: false, error: error instanceof ApiError ? error.message : redact(error.message || 'Operation failed').slice(0, 1000), ...(error.status === 409 && error.code === 'RELEASE_PREPARATION_RUNNING' ? { code: 'RELEASE_PREPARATION_RUNNING' } : {}) }); }
+    } catch (error) { reply(error instanceof ApiError ? error.status : [400,403,404,409,429,503,504].includes(error.status) ? error.status : 400, { ok: false, error: error instanceof ApiError ? error.message : redact(error.message || 'Operation failed').slice(0, 1000), ...(error.status === 409 && error.code === 'RELEASE_PREPARATION_RUNNING' ? { code: 'RELEASE_PREPARATION_RUNNING' } : {}), ...(error.code === 'RELEASE_NOT_SUBMITTED' && error.submissionAttempted === false ? { code: 'RELEASE_NOT_SUBMITTED', submissionAttempted: false } : {}) }); }
   } }));
 }
