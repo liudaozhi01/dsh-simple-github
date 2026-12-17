@@ -104,9 +104,16 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
         res.on('data', chunk => { length += Buffer.byteLength(chunk); if (length > 1024 * 1024) req.destroy(fail('SSH 响应超过限制', 503)); else output += chunk; });
         res.on('error', finish);
         res.on('end', () => {
-          if (res.statusCode !== 200) return finish(fail(`SSH 桥接失败 (${res.statusCode})`, 503));
+          if (res.statusCode !== 200) return finish(fail(res.statusCode === 404
+            ? 'SSH 插件接口不存在（HTTP 404）；请安装并启用 SSH 插件，旧版请更新至 0.4.21 或兼容新版'
+            : res.statusCode === 403 ? 'SSH 插件接口拒绝本机访问（HTTP 403）；请检查 SSH 插件与 DSH 的兼容性'
+            : `SSH 插件接口调用失败（HTTP ${res.statusCode}）；请检查 SSH 连接，旧版请更新至 0.4.21 或兼容新版`, 503));
           try {
-            if (!file) return finish(null, JSON.parse(output));
+            if (!file) {
+              let data;
+              try { data = JSON.parse(output); } catch { throw fail('SSH 插件接口返回了无效 JSON；请检查 SSH 插件版本，更新后重试读取状态', 503); }
+              return finish(null, data);
+            }
             const lines = output.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
             if (lines.filter(line => line.type === 'result').length !== 1 || lines.at(-1)?.type !== 'result' || lines.at(-1).ok !== true) throw fail('上传未明确成功', 503);
             finish(null, lines.at(-1));
@@ -115,7 +122,7 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
       });
       const timer = setTimeout(() => req.destroy(fail('SSH 超时；请查询状态，不要重试发布', 503)), 240000);
       function finish(error, value) { if (done) return; done = true; clearTimeout(timer); requests.delete(req); source?.destroy(); if (error) { req.destroy(); reject(error); } else resolve(value); }
-      requests.add(req); req.on('error', finish);
+      requests.add(req); req.on('error', error => finish(localFailures.has(error) ? error : fail('无法连接本机 SSH 插件接口；请确认 SSH 插件已启用，更新或重启后重试读取状态', 503)));
       if (file) { source = createReadStream(file); source.on('error', error => req.destroy(error)); source.pipe(req); }
       else req.end(json ? JSON.stringify(json) : undefined);
     });
@@ -123,7 +130,8 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
   async function host(profile) {
     const data = await bridge('/api/dsh-ssh/hosts');
     const matches = data?.hosts?.filter(item => item.alias === profile.target.alias);
-    if (!Array.isArray(matches) || matches.length !== 1) throw fail('固定 SSH 主机缺失或重复', 503);
+    if (!Array.isArray(data?.hosts)) throw fail('SSH 主机列表接口不兼容；请更新 SSH 插件至 0.4.21 或兼容新版', 503);
+    if (!Array.isArray(matches) || matches.length !== 1) throw fail(`SSH 主机别名 ${profile.target.alias} 未配置或重复；请在 SSH 插件的主机设置中核对`, 503);
     const item = matches[0], target = profile.target;
     // Team mode uses each member's saved SSH account; fixed destination remains pinned.
     // Its actual identity is rechecked around upload/exec and authorized by SO_PEERCRED.
@@ -140,7 +148,12 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
       const reason = responseReason || knownReleaseRefusal(result.stderr) || knownReleaseRefusal(result.stdout);
       if (reason) throw fail(reason, refusalStatus(reason));
     }
-    if (!result || result.exitCode !== 0 || result.timedOut || result.truncated || typeof result.stdout !== 'string') throw fail('远程操作未明确响应；请查询状态，不要重复提交发布', 503);
+    if (!result || typeof result !== 'object' || typeof result.stdout !== 'string') throw fail('SSH 命令执行接口响应不兼容；终端连接成功不代表接口正常，请更新 SSH 插件至 0.4.21 或兼容新版', 503);
+    if (result.timedOut) throw fail('SSH 远程命令执行超时；请查询状态，不要重复提交发布', 503);
+    if (result.truncated) throw fail('SSH 远程命令输出被截断，无法确认发布状态；请检查 SSH 插件输出限制', 503);
+    if (result.exitCode !== 0) throw fail(Number.isInteger(result.exitCode)
+      ? `服务器发布入口执行失败（退出码 ${result.exitCode}）；请在 SSH 插件中检查命令执行结果`
+      : 'SSH 未返回有效的命令退出码；请更新 SSH 插件至 0.4.21 或兼容新版，并查询状态，不要重复提交发布', 503);
     return result.stdout;
   }
   async function request({ profile: inputProfile, action, body, bundle, onProgress }) {
@@ -236,6 +249,9 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
       response = await run(request);
     }
     catch (error) {
+      // Only errors constructed locally may pass through. Never expose raw
+      // remote stderr, credentials or arbitrary injected transport messages.
+      if (localFailures.has(error)) throw error;
       const reason = knownReleaseRefusal(error?.message);
       throw fail(reason || '临时发布入口未明确响应；请查询状态，不要重复提交发布', reason ? refusalStatus(reason) : 503);
     }
