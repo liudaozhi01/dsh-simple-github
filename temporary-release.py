@@ -248,7 +248,9 @@ class Release:
         uid=os.environ.get('SUDO_UID', '')
         require(self.user and uid.isdecimal() and pwd.getpwnam(self.user).pw_uid == int(uid), 'Verified sudo identity required')
         self.env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(self.state), 'DOCKER_CONFIG': str(docker_config)}
-        self.broker=os.environ.get('DSH_RELEASE_BROKER') == '1'
+        self.broker=broker
+        # Server policy, never a member-supplied switch or a fallback on MCP failure.
+        self.oa_only=broker and self.project_id is None
         require(self.broker or self.user == profile['target']['user'], 'Configured SSH user mismatch')
         if self.broker:
             self.env['DSH_RELEASE_BROKER']='1'
@@ -265,8 +267,17 @@ class Release:
         require(environment in self.roots, 'Unknown environment')
     def database_enabled(self):
         return getattr(self, 'broker', False) and getattr(self, 'project_id', None) is None
+    def oa_dev(self, environment):
+        return environment == 'dev' and getattr(self, 'oa_only', False)
     def mcp_enabled(self, environment):
-        return environment == 'dev' and getattr(self, 'broker', False) and getattr(self, 'project_id', None) is None
+        return environment == 'dev' and getattr(self, 'broker', False) and getattr(self, 'project_id', None) is None and not self.oa_dev(environment)
+    def require_mcp_absent(self, environment):
+        if self.oa_dev(environment):
+            # Compose ps may hide orphans after the administrator removes the service.
+            ids=self.run([self.config['docker'], 'ps', '-a', '-q', '--filter',
+                          'label=com.docker.compose.project=' + self.projects[environment],
+                          '--filter', 'label=com.docker.compose.service=mcp'])
+            require(not ids.strip(), 'OA-only migration required')
     def app_services(self, environment):
         return ('api', 'web', 'mcp') if self.mcp_enabled(environment) else ('api', 'web')
     def mcp_compose(self):
@@ -567,6 +578,9 @@ class Release:
         return self.run([*command, *args], cwd=root, extra=extra, timeout=180)
     def config_snapshot(self, environment, images=None, override=False):
         value=loads(self.compose(environment, ['config', '--format', 'json'], images, override))
+        if self.oa_dev(environment):
+            require('mcp' not in value.get('services', {}), 'OA-only migration required')
+            self.require_mcp_absent(environment)
         if self.mcp_enabled(environment):
             try:
                 require(set(value.get('services', {})) == {'api', 'web', 'mcp', 'db'}, 'MCP service required')
@@ -592,6 +606,8 @@ class Release:
             require(not path.is_symlink(), 'Unsafe override symlink')
             return False
         content=secure(path).read_text()
+        if self.oa_dev(environment):
+            require('\n  mcp:' not in content, 'OA-only migration required')
         mcp=r'(?:  mcp:\n    image: sha256:[a-f0-9]{64}\n)?' if self.mcp_enabled(environment) else ''
         require(re.fullmatch(re.escape(OVERRIDE_HEADER) + r'services:\n  api:\n    image: sha256:[a-f0-9]{64}\n  web:\n    image: sha256:[a-f0-9]{64}\n' + mcp, content), 'Existing override is not release-managed images only')
         return True
@@ -600,6 +616,7 @@ class Release:
         for image in images.values():
             require(self.run([self.config['docker'], 'image', 'inspect', '--format', '{{.Id}}', image]).strip() == image, 'Local image ID not available')
     def observe(self, environment):
+        self.require_mcp_absent(environment)
         result={}
         for service in (*self.app_services(environment), 'db'):
             ids=self.compose(environment, ['ps', '-a', '-q', service], override=self.active_override(environment)).split()
@@ -654,7 +671,7 @@ class Release:
         try:
             observed=self.observe(environment)
             schema_repair=environment == 'test' and self.database_enabled() and images is not None and release is not None
-            joint_restore=mcp_required and images is not None
+            joint_restore=(mcp_required or self.oa_dev(environment)) and images is not None
             require(observed['db']['healthy'] and (schema_repair or joint_restore or all(x['healthy'] or (s == 'mcp' and x.get('present') is False) for s, x in observed.items())), 'Existing services must be healthy')
         except Refused as error:
             if str(error) not in ('Expected one existing container per service', 'Existing services must be healthy'):
@@ -678,8 +695,12 @@ class Release:
         value={'planId': key, 'environment': environment, 'remote': {'repository': self.profile['repository'], 'branch': self.profile['branch'], 'head': head}, 'expiresAt': int(time.time()) + 300, 'actor': self.user, 'fingerprint': digest(config), 'previous': observed, 'images': images, 'sourceReleaseId': release}
         if mcp_required:
             value['mcpRequired']=True
+        if self.oa_dev(environment):
+            value['deploymentMode']='oa-only'
         self.put('plan', key, value)
         result={k: value[k] for k in ('planId', 'environment', 'remote', 'expiresAt')}
+        if self.oa_dev(environment):
+            result.update(capabilities={'oaOnlyRelease': 1}, deploymentMode='oa-only')
         if mcp_required:
             result['capabilities']={'devMcpRelease': 2}
             result['deploymentMode']='compose'
@@ -732,12 +753,13 @@ class Release:
         source=self.get('job', body['jobId'])
         require(not (environment == 'test' and self.database_enabled()), 'Test image-only restore requires database compatibility review')
         require(self.restore_source(source, environment), 'Successful same-environment job required')
-        self.inspect_images(source['images'])
+        images={s: source['images'][s] for s in self.app_services(environment)}
+        self.inspect_images(images)
         if self.mcp_enabled(environment):
             self.mcp_candidate(source)
             self.mcp_preflight()
         with self.lock('operation-' + environment, blocking=False):
-            result=self.plan(secrets.token_hex(16), environment, source['head'], source['images'], body['jobId'])
+            result=self.plan(secrets.token_hex(16), environment, source['head'], images, body['jobId'])
             plan=self.get('plan', result['planId'])
             plan['operation']='restore'
             self.put('plan', result['planId'], plan)
@@ -746,7 +768,8 @@ class Release:
         return (job.get('environment') == environment and environment in ('dev', 'test')
                 and job.get('status') in ('ready', 'accepted')
                 and type(job.get('head')) is str and SHA.fullmatch(job['head']) is not None
-                and type(job.get('images')) is dict and set(job['images']) == set(self.app_services(environment))
+                and type(job.get('images')) is dict and (set(job['images']) == set(self.app_services(environment))
+                    or (self.oa_dev(environment) and job.get('deploymentMode') is None and set(job['images']) == {'api','web','mcp'}))
                 and all(type(v) is str and IMAGE.fullmatch(v) for v in job['images'].values()))
     def new_operation_allowed(self, environment, plan=None):
         jobs=[loads(secure(p).read_text()) for p in self.state.glob('job-*.json')]
@@ -762,7 +785,8 @@ class Release:
                 continue
             db=old.get('database') or {}
             require(not (old.get('maintenance') or (old.get('stage', '').startswith('db-') and old['stage'] != 'db-preflight' and not old.get('recoverySucceeded')) or db.get('retryStatus') in ('maintenance', 'needs-review') or (old['status'] not in ('ready', 'accepted') and db.get('status') in ('backed-up', 'migrating', 'restoring', 'synchronized'))), 'Database recovery blocks new deployment')
-            if self.mcp_enabled(environment) and old['status'] not in ('ready', 'accepted') and (old.get('stage') in ('mcp-applying', 'mcp-health') or (old.get('mcp') or {}).get('status') in ('applying', 'uncertain') or old.get('applicationChanged') and old.get('mcp')):
+            if (self.mcp_enabled(environment) or self.oa_dev(environment)) and old['status'] not in ('ready', 'accepted') and (old.get('stage') in ('mcp-applying', 'mcp-health') or (old.get('mcp') or {}).get('status') in ('applying', 'uncertain') or old.get('applicationChanged') and old.get('mcp')):
+                require(not self.oa_dev(environment), 'Unresolved joint release requires administrator review')
                 require(plan and plan.get('operation') == 'restore', 'Uncertain Dev MCP release requires read-only reconciliation and explicit bound restore')
                 recovered.append(old['jobId'])
             require(not (old['status'] == 'running' and old.get('stage') in ('applying', 'health')), 'Active worker blocks new deployment')
@@ -790,6 +814,8 @@ class Release:
                 return self.public_job(job)
             require(time.time() <= plan['expiresAt'], 'Plan expired')
             mcp_required=self.mcp_enabled(plan['environment'])
+            if self.oa_dev(plan['environment']):
+                require(plan.get('deploymentMode') == 'oa-only' and 'mcpRequired' not in plan, 'OA-only migration required')
             if mcp_required:
                 require(plan.get('mcpRequired') is True and body.get('mcpRestartAccepted') is True, 'Explicit Dev MCP restart and reconnect acknowledgement required')
                 if plan.get('operation') == 'restore':
@@ -809,6 +835,8 @@ class Release:
                 job={'jobId': job_id, 'planId': key, 'environment': plan['environment'], 'actor': self.user, 'status': 'pending', 'stage': 'queued', 'createdAt': int(time.time()), 'workerToken': token, 'recoveredMaintenance': recovered}
                 if mcp_required:
                     job['mcpRestartAccepted']=True
+                if self.oa_dev(plan['environment']):
+                    job.update(deploymentMode='oa-only', head=plan['remote']['head'])
                 if plan['environment'] == 'dev' and plan.get('operation') != 'restore':
                     job['bundle']=body['bundle']
                 self.put('job', job_id, job)
@@ -883,6 +911,9 @@ class Release:
                     pass
                 self.put('job', key, job)
                 require(time.time() <= plan['expiresAt'], 'Plan expired before worker start')
+                if self.oa_dev(environment):
+                    require(job.get('deploymentMode') == plan.get('deploymentMode') == 'oa-only'
+                            and 'mcpRequired' not in plan and 'mcpRestartAccepted' not in job, 'OA-only migration required')
                 if self.mcp_enabled(environment):
                     require(job.get('mcpRestartAccepted') is True and plan.get('mcpRequired') is True, 'Dev MCP restart was not acknowledged')
                     if plan.get('operation') == 'restore':
@@ -944,6 +975,9 @@ class Release:
                     job['database'].update(status='synchronized', migration=migration)
                     self.put('job', key, job)
                     database.restore_network()
+                if self.oa_dev(environment):
+                    require(self.active_override(environment) == override and self.config_snapshot(environment, override=override) == current
+                            and self.observe(environment) == plan['previous'], 'Compose or containers changed during build')
                 job.update(stage='applying', previous=plan['previous'], fingerprint=plan['fingerprint'], images=images, head=plan['remote']['head'], marker=secrets.token_hex(16))
                 application_attempted=True
                 if mcp_required:
@@ -1057,6 +1091,8 @@ class Release:
     def public_job(job):
         keys=('jobId', 'environment', 'stage', 'createdAt', 'head', 'images', 'releaseId', 'actor')
         result={k: job[k] for k in keys if k in job}
+        if job.get('deploymentMode') == 'oa-only' and job.get('environment') == 'dev':
+            result['deploymentMode']='oa-only'
         result['status']='delivered' if job['status'] in ('ready', 'accepted') else job['status']
         result['accepted']=job['status'] == 'accepted'
         created=job.get('createdAt', 0)

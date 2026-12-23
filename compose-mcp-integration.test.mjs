@@ -85,6 +85,8 @@ class Release(engine.Release):
     service=args[-1]
     return '' if service=='mcp' and not self.present else self.rows[(e,service)]['Id']+'\n'
    raise AssertionError('Mutating Docker command during read-only fixture: '+repr(args))
+  if args==['ps','-a','-q','--filter','label=com.docker.compose.project=oa-dev','--filter','label=com.docker.compose.service=mcp']:
+   return self.rows[('dev','mcp')]['Id'] if self.present else ''
   if args[:2]==['image','inspect']:
    image=args[-1]
    if '--format' in args:return image+'\n'
@@ -103,6 +105,31 @@ class Tests(unittest.TestCase):
   self.secure=patch.object(engine,'secure',lambda p,directory=False:pathlib.Path(p));self.secure.start()
   self.r=Release(self.root)
  def tearDown(self):self.secure.stop();self.tmp.cleanup()
+ def test_real_engine_initialization_selects_oa_only_without_mcp_image(self):
+  import os,pwd
+  profile={**self.r.profile,'projects':self.r.projects,'roots':{k:str(v) for k,v in self.r.roots.items()},'stateRoot':str(self.root/'private-state'),'baseImages':{}}
+  env={'DSH_RELEASE_BROKER':'1','DSH_RELEASE_MYSQL_IMAGE':'mysql@sha256:'+'3'*64,'SUDO_USER':pwd.getpwuid(os.getuid()).pw_name,'SUDO_UID':str(os.getuid())}
+  with patch.object(os,'geteuid',return_value=0),patch.object(engine,'validate_stage',return_value=self.r.stage),patch.object(engine,'validate_profile',return_value=profile),patch.dict(os.environ,env,clear=True):
+   r=engine.Release(profile)
+   self.assertTrue(r.oa_dev('dev'));self.assertFalse(r.mcp_enabled('dev'));self.assertTrue(r.database_enabled())
+   self.assertEqual(r.app_services('dev'),('api','web'));self.assertFalse(r.oa_dev('test'))
+   os.environ['DSH_RELEASE_PROJECT_ID']='other'
+   other=engine.Release(profile);self.assertFalse(other.oa_dev('dev'));self.assertFalse(other.database_enabled())
+ def test_oa_only_requires_completed_migration_and_rechecks_orphans(self):
+  r=self.r;r.oa_only=True
+  with self.assertRaisesRegex(engine.Refused,'OA-only migration required'):r.check({'head':HEAD})
+  del r.configs['dev']['services']['mcp']
+  with self.assertRaisesRegex(engine.Refused,'OA-only migration required'):r.check({'head':HEAD})
+  r.present=False
+  override=r.roots['dev']/'compose.override.yaml'
+  override.write_text(engine.OVERRIDE_HEADER+'services:\n'+''.join('  '+s+':\n    image: '+img+'\n' for s,img in IMAGES.items()))
+  with self.assertRaisesRegex(engine.Refused,'OA-only migration required'):r.check({'head':HEAD})
+  override.write_text(override.read_text().split('  mcp:')[0])
+  plan=r.check({'head':HEAD});self.assertEqual(plan['deploymentMode'],'oa-only')
+  self.assertEqual(set(r.observe('dev')),{'api','web','db'})
+  r.present=True
+  with self.assertRaisesRegex(engine.Refused,'OA-only migration required'):r.observe('dev')
+  self.assertEqual(set(r.observe('test')),{'api','web','db'})
  def test_real_config_snapshot_and_runtime_observation(self):
   self.assertEqual(set(self.r.config_snapshot('dev')['services']),{'api','web','db','mcp'})
   observed=self.r.observe('dev');self.assertTrue(observed['mcp']['healthy']);self.assertTrue(observed['mcp']['present'])
@@ -214,5 +241,5 @@ test('Compose MCP cross-module integration uses isolated process boundaries', ()
     cwd: directory, encoding: 'utf8', timeout: 30000,
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stderr, /Ran 15 tests/);
+  assert.match(result.stderr, /Ran 17 tests/);
 });

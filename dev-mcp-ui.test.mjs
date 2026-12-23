@@ -17,7 +17,7 @@ const all = node => [node, ...node.children.flatMap(all)];
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const HEAD = 'a'.repeat(40), MCP_HEAD = 'b'.repeat(40);
 const MCP_IMAGE = 'sha256:' + 'c'.repeat(64), BUNDLE_SHA = 'd'.repeat(64);
-async function fixture(exercise, { confirmed = true, jobs = [] } = {}) {
+async function fixture(exercise, { confirmed = true, jobs = [], planError } = {}) {
   const old = { document: globalThis.document, fetch: globalThis.fetch, confirm: globalThis.confirm, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
   const calls = [], confirmations = [], timers = new Map(); let next = 0, dispose;
   globalThis.document = { createElement: tag => new Element(tag) };
@@ -26,9 +26,10 @@ async function fixture(exercise, { confirmed = true, jobs = [] } = {}) {
   globalThis.clearTimeout = id => timers.delete(id);
   globalThis.fetch = async (url, options = {}) => {
     const body = options.body && JSON.parse(options.body); calls.push({ url, body });
+    if (planError && url.endsWith('/docker-plan')) return { ok: false, status: 503, json: async () => ({ error: planError }) };
     const data = url.endsWith('/status') ? { csrfToken: 'csrf', user: { name: '刘道志', login: 'test-login' }, project: { repository: 'ssal-team/XiAN-OA', branch: 'dev' }, oaDeploymentAvailable: true }
       : url.endsWith('/docker-overview') ? { jobs, releaseId: 'dev-release' }
-      : url.endsWith('/docker-plan') || url.endsWith('/docker-restore') || url.endsWith('/docker-promote') ? { planId: 'plan-one', head: HEAD, deploymentMode: 'compose', capabilities: { devMcpRelease: 2 } }
+      : url.endsWith('/docker-plan') || url.endsWith('/docker-restore') || url.endsWith('/docker-promote') ? { planId: 'plan-one', head: HEAD, deploymentMode: 'oa-only', capabilities: { oaOnlyRelease: 1 } }
       : url.endsWith('/docker-progress') ? { progress: { state: 'idle' } }
       : url.endsWith('/update-check') ? { available: false }
       : { jobId: 'new-job', environment: 'dev', status: 'pending', head: HEAD };
@@ -43,26 +44,34 @@ async function fixture(exercise, { confirmed = true, jobs = [] } = {}) {
   } finally { dispose?.(); assert.equal(timers.size, 0); Object.assign(globalThis, old); }
 }
 
-function mcpWarning(text) {
-  assert.match(text, /MCP/); assert.match(text, /同一套 Compose/); assert.match(text, /重启/); assert.match(text, /令牌.*失效/); assert.match(text, /重新(?:登录)?连接/);
+function oaWarning(text) {
+  assert.match(text, /仅(?:发布|恢复) OA 前端和后端/); assert.match(text, /MCP 暂停/); assert.doesNotMatch(text, /重启|令牌/);
 }
-test('dev publish confirms paired MCP restart and forwards literal acknowledgement', () => fixture(async ({ click, calls, confirmations }) => {
-  await click('发布 dev'); mcpWarning(confirmations[0]);
-  assert.equal(calls.find(call => call.url.endsWith('/docker-start')).body.mcpRestartAccepted, true);
+test('dev publish confirms OA-only release without MCP restart', () => fixture(async ({ click, calls, confirmations }) => {
+  await click('发布 dev'); oaWarning(confirmations[0]);
+  assert.equal(Object.hasOwn(calls.find(call => call.url.endsWith('/docker-start')).body, 'mcpRestartAccepted'), false);
 }));
+for (const planError of ['服务器尚不支持 OA 独立发布，请管理员升级受控发布入口并完成迁移；本次未上传源码或提交任务。', '检测到遗留 MCP 服务配置，请管理员先完成 OA 独立发布迁移，再重新检查。']) {
+  test('dev shows release plan refusal without confirmation or start: ' + planError, () => fixture(async ({ root, click, calls, confirmations }) => {
+    await click('发布 dev');
+    assert.ok(all(root).some(node => node.textContent.includes(planError)));
+    assert.equal(calls.filter(call => call.url.endsWith('/docker-start')).length, 0);
+    assert.deepEqual(confirmations, []);
+  }, { planError }));
+}
 test('cancelled dev publish never submits', () => fixture(async ({ click, calls, confirmations }) => {
-  await click('发布 dev'); mcpWarning(confirmations[0]);
+  await click('发布 dev'); oaWarning(confirmations[0]);
   assert.equal(calls.filter(call => call.url.endsWith('/docker-start')).length, 0);
 }, { confirmed: false }));
 const historical = { jobId: 'old-job', environment: 'dev', status: 'delivered', head: HEAD, createdAt: 1,
   images: { api: 'sha256:' + 'e'.repeat(64), web: 'sha256:' + 'f'.repeat(64), mcp: MCP_IMAGE },
   mcp: { deploymentMode: 'compose', imageId: MCP_IMAGE, bundleSha256: BUNDLE_SHA, head: HEAD, status: 'verified', reconnectRequired: true, authAcceptance: 'pending-reconnect' } };
-test('dev restore confirms paired MCP restore and forwards restart acceptance', () => fixture(async ({ click, calls, confirmations }) => {
-  await click('恢复到此版本'); mcpWarning(confirmations[0]); assert.match(confirmations[0], /恢复/);
-  assert.equal(calls.find(call => call.url.endsWith('/docker-start')).body.mcpRestartAccepted, true);
+test('dev restore confirms OA-only restore from historical three-image snapshot', () => fixture(async ({ click, calls, confirmations }) => {
+  await click('恢复到此版本'); oaWarning(confirmations[0]); assert.match(confirmations[0], /恢复/);
+  assert.equal(Object.hasOwn(calls.find(call => call.url.endsWith('/docker-start')).body, 'mcpRestartAccepted'), false);
 }, { jobs: [historical] }));
 test('cancelled dev restore never submits', () => fixture(async ({ click, calls, confirmations }) => {
-  await click('恢复到此版本'); mcpWarning(confirmations[0]);
+  await click('恢复到此版本'); oaWarning(confirmations[0]);
   assert.equal(calls.filter(call => call.url.endsWith('/docker-start')).length, 0);
 }, { confirmed: false, jobs: [historical] }));
 test('test publication does not restart dev MCP or forward its confirmation', () => fixture(async ({ click, calls, confirmations }) => {
@@ -86,7 +95,7 @@ test('partial MCP failure displays separate version, reconnect and pending auth 
 test('MCP UI reads explicit component fields and retains uncertain result semantics', async () => {
   const source = await readFile(new URL('panel.js', sourceRoot), 'utf8');
   for (const field of ['reconnectRequired', 'authAcceptance', 'mcp', 'deploymentMode', 'imageId', 'bundleSha256']) assert.ok(source.includes(field), 'missing explicit field ' + field);
-  assert.match(source, /mcpRestartAccepted/); assert.match(source, /结果待核对/);
+  assert.doesNotMatch(source, /mcpRestartAccepted/); assert.match(source, /结果待核对/);
 });
 
 test('delivered job already in history keeps its appended MCP status and reconnect instructions', () => fixture(async ({ root }) => {
@@ -122,23 +131,28 @@ const unpairedSnapshots = [
   ['missing image identity', { ...historical.mcp, imageId: undefined }],
   ['unverified image', { ...historical.mcp, status: 'uncertain' }],
 ];
-for (const [reason, mcp] of unpairedSnapshots) test('unrestorable ' + reason + ' remains visible as history and never submits', () => fixture(async ({ root, node, calls, confirmations }) => {
+for (const [reason, mcp] of unpairedSnapshots) test('OA restore does not depend on historical MCP metadata: ' + reason, () => fixture(async ({ root, click, calls, confirmations }) => {
   assert.ok(all(root).some(node => node.textContent === 'dev 版本历史（1）'));
-  assert.ok(all(root).some(node => node.tagName === 'code' && node.textContent === HEAD.slice(0, 12)));
-  const restore = node('恢复到此版本');
-  assert.equal(restore.disabled, true);
-  // A stale/programmatic event must retain the same no-write guard as the button.
-  restore.onclick(); await tick(); await tick();
-  assert.equal(calls.filter(call => call.url.endsWith('/docker-restore') || call.url.endsWith('/docker-start')).length, 0);
-  assert.deepEqual(confirmations, []);
+  assert.ok(all(root).some(node => node.textContent === '旧版记录／配套待核对'));
+  await click('恢复到此版本'); oaWarning(confirmations[0]);
+  assert.deepEqual(calls.find(call => call.url.endsWith('/docker-start')).body, { planId: 'plan-one', confirmation: true, databaseRiskAccepted: true });
 }, { jobs: [{ ...historical, mcp }] }));
 
-test('missing recorded MCP image disables restore without hiding historical version', () => fixture(async ({ root, node, calls }) => {
-  assert.ok(all(root).some(node => node.textContent === 'dev 版本历史（1）'));
+const oaJob = { jobId: 'oa-job', environment: 'dev', status: 'delivered', head: HEAD, deploymentMode: 'oa-only',
+  images: { api: historical.images.api, web: historical.images.web } };
+test('OA-only two-image release shows OA success and restores without MCP', () => fixture(async ({ root, click, calls, confirmations }) => {
+  const text = all(root).map(node => node.textContent).join('\n');
+  assert.match(text, /dev · OA 部署成功/); assert.match(text, /MCP 暂停/);
+  assert.doesNotMatch(text, /配套验收|运行版本已核验|MCP 状态|仅系统（旧记录）/);
+  await click('恢复到此版本'); oaWarning(confirmations[0]);
+  assert.deepEqual(calls.find(call => call.url.endsWith('/docker-start')).body, { planId: 'plan-one', confirmation: true, databaseRiskAccepted: true });
+}, { jobs: [oaJob] }));
+
+for (const key of ['api', 'web']) test('missing OA ' + key + ' image prevents even programmatic restore', () => fixture(async ({ node, calls }) => {
   assert.equal(node('恢复到此版本').disabled, true);
   node('恢复到此版本').onclick(); await tick(); await tick();
   assert.equal(calls.filter(call => call.url.endsWith('/docker-restore') || call.url.endsWith('/docker-start')).length, 0);
-}, { jobs: [{ ...historical, images: { api: historical.images.api, web: historical.images.web } }] }));
+}, { jobs: [{ ...historical, images: { ...historical.images, [key]: undefined } }] }));
 
 const uncertain = { jobId: 'uncertain-job', environment: 'dev', status: 'uncertain', head: MCP_HEAD, createdAt: 2,
   activity: { state: 'interrupted' }, images: { ...historical.images }, mcp: { ...historical.mcp, head: MCP_HEAD, status: 'uncertain', reconnectRequired: true, authAcceptance: 'pending-reconnect' } };

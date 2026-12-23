@@ -16,7 +16,7 @@ class Tests(unittest.TestCase):
   self.tmp=tempfile.TemporaryDirectory();self.root=pathlib.Path(self.tmp.name)
   self.engine=self.root/'engine.py';self.engine.write_text('# trusted engine')
   self.build=self.root/'build.py';self.build.write_text('# trusted build')
-  for name in ['xian-oa-test-database.py','xian-oa-test-schema-plan.py','xian-oa-mcp-compose.py']:(self.root/name).write_text('# trusted '+name)
+  for name in ['xian-oa-test-database.py','xian-oa-test-schema-plan.py']:(self.root/name).write_text('# trusted '+name)
   self.config={'profile':{'stateRoot':str(self.root/'state')},'allowedUsers':{'dev':['alice'],'test':['reviewer']},'mysqlImage':'mysql@sha256:'+'1'*64};self.broker=b.Broker(self.config)
  def tearDown(self):self.tmp.cleanup()
  def dispatch(self,check,project=None,private=None):
@@ -24,15 +24,15 @@ class Tests(unittest.TestCase):
   def path(value):return self.root if value=='/var/tmp' else real(value)
   with patch.object(b,'Path',side_effect=path),patch.object(b,'ENGINE',self.engine),patch.object(b,'BUILD',self.build),patch.object(b,'PROJECT_ID',project),patch.object(b,'private',side_effect=private),patch.object(b.pwd,'getpwuid',return_value=SimpleNamespace(pw_name='alice')),patch.object(b,'execute',side_effect=check):
    return self.broker.dispatch({'action':'check','body':{'head':'a'*40}},1001)
- def test_legacy_copies_trusted_mcp_helper_privately(self):
+ def test_oa_only_copies_trusted_database_helpers_without_mcp(self):
   observed=[]
   def execute(stage,*args):
-   self.assertEqual((stage/'mcp-compose.py').read_text(),'# trusted xian-oa-mcp-compose.py')
-   for name in ['script.py','build.py','database.py','schema-plan.py','mcp-compose.py']:
+   self.assertEqual({p.name for p in stage.iterdir()},{'script.py','build.py','database.py','schema-plan.py'})
+   for name in ['script.py','build.py','database.py','schema-plan.py']:
     metadata=(stage/name).lstat();self.assertTrue(stat.S_ISREG(metadata.st_mode));self.assertEqual(stat.S_IMODE(metadata.st_mode),0o600)
    return {'ok':True}
   self.assertEqual(self.dispatch(execute,private=lambda p,*_:observed.append(p)),{'ok':True})
-  self.assertIn(self.root/'xian-oa-mcp-compose.py',observed)
+  self.assertNotIn(self.root/'xian-oa-mcp-compose.py',observed)
   self.assertFalse(any(p.name.startswith('dsh-release-') for p in self.root.iterdir()))
  def test_other_namespace_does_not_copy_or_validate_oa_helpers(self):
   observed=[]
@@ -40,16 +40,18 @@ class Tests(unittest.TestCase):
    self.assertEqual(set(p.name for p in stage.iterdir()),{'script.py','build.py'});return {'ok':True}
   self.dispatch(execute,project='other-app',private=lambda p,*_:observed.append(p))
   self.assertFalse(any(p.name=='xian-oa-mcp-compose.py' for p in observed))
- def test_untrusted_installed_mcp_helper_stops_dispatch(self):
+ def test_untrusted_installed_database_helper_stops_dispatch(self):
   calls=[]
   def private(path,*args):
-   if path.name=='xian-oa-mcp-compose.py':raise b.Refused('Unsafe root-owned path')
+   if path.name=='xian-oa-test-database.py':raise b.Refused('Unsafe root-owned path')
   with self.assertRaisesRegex(b.Refused,'Unsafe root-owned path'):self.dispatch(lambda *args:calls.append(args),private=private)
   self.assertEqual(calls,[]);self.assertFalse(any(p.name.startswith('dsh-release-') for p in self.root.iterdir()))
- def test_missing_installed_mcp_helper_fails_closed(self):
-  (self.root/'xian-oa-mcp-compose.py').unlink();calls=[]
-  with self.assertRaises(FileNotFoundError):self.dispatch(lambda *args:calls.append(args))
-  self.assertEqual(calls,[])
+ def test_old_config_does_not_activate_mcp_image_or_helper(self):
+  self.config['mcpPythonImage']='python@sha256:'+'a'*64
+  def execute(stage,profile,action,body,user,uid,mysql):
+   self.assertFalse((stage/'mcp-compose.py').exists());self.assertEqual(mysql,self.config['mysqlImage'])
+   return {'ok':True}
+  self.assertEqual(self.dispatch(execute),{'ok':True})
  def test_start_schema_forwards_explicit_mcp_consent_in_both_hops(self):
   request={'action':'start','body':{'planId':'a'*32,'confirmation':True,'databaseRiskAccepted':True,'mcpRestartAccepted':True}}
   wire=json.dumps(request).encode();self.assertEqual(b.request_object(wire),request);self.assertEqual(e.validate_request(wire),request)

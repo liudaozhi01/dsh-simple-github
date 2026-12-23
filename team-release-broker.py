@@ -113,7 +113,8 @@ def load_config():
     require(type(value) is dict and required <= set(value)
             and set(value) <= required | {'mcpPythonImage'}, 'Invalid broker config')
     require(type(value['mysqlImage']) is str and PIN.fullmatch(value['mysqlImage']), 'Reviewed MySQL digest required')
-    if 'mcpPythonImage' in value:
+    # OA-only releases accept the former config key but never use its image.
+    if PROJECT_ID is not None and 'mcpPythonImage' in value:
         require(type(value['mcpPythonImage']) is str and PIN.fullmatch(value['mcpPythonImage']),
                 'Reviewed MCP Python digest required')
     private(BUILD)
@@ -262,8 +263,7 @@ class Broker:
             # Other project namespaces retain their existing release contract.
             if PROJECT_ID is None:
                 for installed, staged in (('xian-oa-test-database.py', 'database.py'),
-                                          ('xian-oa-test-schema-plan.py', 'schema-plan.py'),
-                                          ('xian-oa-mcp-compose.py', 'mcp-compose.py')):
+                                          ('xian-oa-test-schema-plan.py', 'schema-plan.py')):
                     helper = ENGINE.parent / installed
                     private(helper)
                     with helper.open('rb') as src, (stage / staged).open('xb') as dst:
@@ -275,9 +275,7 @@ class Broker:
                     body['bundle'] = copy_bundle(body['bundle'], uid, stage)
                 else:
                     require('bundle' not in body, 'Test must reuse existing images')
-            arguments = (stage, self.profile, request['action'], body, user, uid, self.config['mysqlImage'])
-            result = (execute(*arguments, mcp_python_image=self.config['mcpPythonImage'])
-                      if PROJECT_ID is None and 'mcpPythonImage' in self.config else execute(*arguments))
+            result = execute(stage, self.profile, request['action'], body, user, uid, self.config['mysqlImage'])
             if request['action'] == 'overview':
                 result = self.public_overview(result, user)
             # A durable job+stage match, NOT response success alone, transfers

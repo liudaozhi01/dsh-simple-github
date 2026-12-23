@@ -14,6 +14,26 @@ const fail = (message, status = 400) => {
   const error = Object.assign(new Error(message), { status });
   localFailures.add(error); return error;
 };
+// Legacy team entries return exit 1 for public failed jobs because they contain
+// an error summary. Only read-only, identity-bound job records may use this
+// compatibility path; protocol and authorization errors still fail closed.
+const FAILURE_JOB_FIELDS = new Set(['jobId', 'environment', 'deploymentMode', 'stage', 'createdAt', 'head', 'images', 'releaseId', 'actor', 'status', 'accepted', 'updatedAt', 'elapsedSeconds', 'activity', 'mcp', 'observed', 'database', 'errorCode', 'errorSummary', 'errorDetails', 'error', 'maintenance', 'readOnly', 'matchesRecordedImages', 'matchesRecordedCompose', 'matchesRecordedMcp', 'ok', 'deploymentProjectId', 'deploymentProtocolVersion', 'deploymentRepository', 'deploymentBranch']);
+const FAILURE_JOB_CODES = new Set(['BUILD_FAILED', 'RELEASE_FAILED', 'DELIVERY_UNCERTAIN', 'DATABASE_RESTORED', 'DATABASE_RESTORE_FAILED']);
+function failureJobResponse(action, body, value) {
+  if (!['status', 'reconcile'].includes(action) || !value || ![Object.prototype, null].includes(Object.getPrototypeOf(value)) || Object.keys(value).some(key => !FAILURE_JOB_FIELDS.has(key))) return false;
+  if (Object.hasOwn(value, 'ok') && value.ok !== true || !/^[a-f0-9]{32}$(?![\s\S])/.test(value.jobId || '') || body?.jobId !== undefined && value.jobId !== body.jobId) return false;
+  if (!['dev', 'test'].includes(value.environment) || !['failed', 'uncertain'].includes(value.status) || value.accepted !== false || !FAILURE_JOB_CODES.has(value.errorCode)) return false;
+  if (Object.hasOwn(value, 'deploymentMode') && (value.environment !== 'dev' || value.deploymentMode !== 'oa-only')) return false;
+  if (typeof value.errorSummary !== 'string' || !value.errorSummary.trim() || value.errorSummary.length > 4096 || value.error !== value.errorSummary) return false;
+  if (typeof value.actor !== 'string' || !value.actor.trim() || value.actor.length > 128 || /[\x00-\x1f\x7f]/.test(value.actor) || typeof value.stage !== 'string' || !value.stage || value.stage.length > 80) return false;
+  if (!['createdAt', 'updatedAt', 'elapsedSeconds'].every(key => Number.isSafeInteger(value[key]) && value[key] >= 0) || value.updatedAt < value.createdAt) return false;
+  if (value.head !== undefined && (typeof value.head !== 'string' || !SHA.test(value.head))) return false;
+  if (value.errorDetails !== undefined && (!Array.isArray(value.errorDetails) || value.errorDetails.length > 20 || value.errorDetails.some(detail => typeof detail !== 'string' || detail.length > 4096))) return false;
+  if (value.maintenance !== undefined && typeof value.maintenance !== 'boolean') return false;
+  if (action === 'reconcile' && (value.readOnly !== true || typeof value.matchesRecordedImages !== 'boolean' || typeof value.matchesRecordedCompose !== 'boolean')) return false;
+  if (value.matchesRecordedMcp !== undefined && typeof value.matchesRecordedMcp !== 'boolean') return false;
+  return true;
+}
 const sourceDownloadMessages = Object.freeze({
   GITHUB_SOURCE_DOWNLOAD_TIMEOUT: 'GitHub 源码包下载超时，请检查网络后重新检查发布。',
   GITHUB_SOURCE_DOWNLOAD_NETWORK: 'GitHub 源码包下载失败，请检查网络连接和 GitHub 登录状态后重新检查发布。',
@@ -33,11 +53,12 @@ const releaseRefusals = new Map([
   ['Database schema difference requires manual review; no SQL executed', '数据库结构差异需要人工审查，未执行 SQL、未修改数据库；请联系管理员核对后再发布。'],
   ['Test image-only restore requires database compatibility review', 'test 历史恢复仅切换程序镜像，需要人工审查数据库兼容性；本次恢复尚未启动。'],
   ['Existing services must be healthy', '发布前检查失败：当前环境服务不健康，请先排查并恢复服务；本次发布尚未启动。'],
-  ['MCP deployment setup required', 'MCP 容器发布尚未配置，请管理员先升级受控发布入口并核对 Compose 配套服务；本次发布尚未启动。'],
-  ['MCP service configuration mismatch', 'MCP 服务配置与受控发布目标不一致，请管理员核对；本次发布尚未启动。'],
-  ['MCP contract verification failed', 'MCP 契约与本次编译后端不一致，已阻止联合发布，请修复后重新检查。'],
-  ['MCP restart confirmation required', '必须明确确认 MCP 重启和现有连接令牌失效风险；本次发布尚未启动。'],
-  ['MCP restore snapshot required', '该历史版本没有完整的 MCP 配套快照，不能进行 dev 联合恢复。'],
+  ['OA-only migration required', '检测到遗留 MCP 服务配置，请管理员先完成 OA 独立发布迁移，再重新检查。'],
+  ['MCP deployment setup required', '服务器仍要求配置 MCP 联合发布，请管理员升级受控发布入口并完成 OA 独立发布迁移。'],
+  ['MCP service configuration mismatch', '服务器仍在检查 MCP 联合发布配置，请管理员升级受控发布入口并完成 OA 独立发布迁移。'],
+  ['MCP contract verification failed', '旧版联合发布的 MCP 契约校验失败，请管理员升级受控发布入口并完成 OA 独立发布迁移。'],
+  ['MCP restart confirmation required', '服务器仍要求确认 MCP 重启，请管理员升级受控发布入口并完成 OA 独立发布迁移。'],
+  ['MCP restore snapshot required', '服务器仍要求 MCP 配套快照，请管理员升级受控发布入口并完成 OA 独立发布迁移。'],
   ['Expected one existing container per service', '发布前检查失败：当前环境存在缺失或未运行的服务容器；本次发布尚未启动。'],
   ['Another release operation is active', '服务器已有发布操作正在执行，请先查询状态，不要重复发布。'],
   ['Active worker blocks new deployment', '服务器仍有发布进程或待核验的启动任务，请先查询状态；本次新发布尚未启动。'],
@@ -146,10 +167,15 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
     if (keys.some(key => item[key] !== target[key]) || (team && (!/^[a-z_][a-z0-9_-]*$/.test(item.user || '') || item.user === 'root')) || !['key', 'password', 'agent'].includes(item.auth) || !Array.isArray(item.proxyJump) || item.proxyJump.length || item.proxyCommand) throw fail('SSH 身份不匹配或包含代理配置', 503);
     return JSON.stringify({ ...target, user: item.user, auth: item.auth, updatedAt: item.updatedAt ?? null });
   }
-  async function exec(profile, command) {
+  async function exec(profile, command, responseContext) {
     const data = await bridge('/api/dsh-ssh/exec', { json: { alias: profile.target.alias, command, timeoutMs: 180000 } });
     const result = data?.result;
     if (result && result.exitCode !== 0 && !result.timedOut && !result.truncated) {
+      if (result.exitCode === 1 && typeof result.stdout === 'string' && responseContext) {
+        try {
+          if (failureJobResponse(responseContext.action, responseContext.body, JSON.parse(result.stdout))) return result.stdout;
+        } catch { /* Non-JSON failures stay private and are handled below. */ }
+      }
       let responseReason;
       try { responseReason = knownReleaseRefusal(JSON.parse(result.stdout)?.error); } catch { /* Non-JSON SSH failures stay private. */ }
       const reason = responseReason || knownReleaseRefusal(result.stderr) || knownReleaseRefusal(result.stdout);
@@ -197,7 +223,7 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
       // Only action/body cross the privilege boundary. Server owns profile and ACL.
       const payload = { action, body: { ...body, ...(remoteBundle ? { bundle: remoteBundle } : {}) } };
       reportReleaseProgress(onProgress, 'submitting');
-      const output = await exec(profile, `/usr/bin/python3 -I ${entryPath} '${encode(payload)}'`);
+      const output = await exec(profile, `/usr/bin/python3 -I ${entryPath} '${encode(payload)}'`, { action, body });
       if (Buffer.byteLength(output) > 65536) throw fail('发布响应超过限制', 503);
       try { return JSON.parse(output); } catch { throw fail('发布响应格式无效', 503); }
     }
@@ -233,7 +259,7 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
  */
 export function createTemporaryReleaseClient({ port, getUser, profile: inputProfile, source, transport, team = false, projectId } = {}) {
   const profile = validateReleaseProfile(inputProfile);
-  const devMcpRequired = team && projectId === undefined && profile.repository.toLowerCase() === 'ssal-team/xian-oa' && profile.branch === 'dev';
+  const oaOnlyRequired = team && projectId === undefined && profile.repository.toLowerCase() === 'ssal-team/xian-oa' && profile.branch === 'dev';
   if (typeof getUser !== 'function') throw new TypeError('Trusted getUser required');
   if (source !== undefined && (typeof source.resolve !== 'function' || typeof source.prepare !== 'function')) throw new TypeError('Trusted source.resolve/prepare required');
   if (projectId !== undefined && (!team || typeof projectId !== 'string' || !/^[a-z][a-z0-9-]{0,39}$(?![\s\S])/.test(projectId))) throw new TypeError('Invalid controlled deployment project ID');
@@ -265,7 +291,7 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
     }
     ensure();
     if (!response || ![Object.prototype, null].includes(Object.getPrototypeOf(response))) throw fail('临时发布入口拒绝或未明确响应；请查询状态', 503);
-    if (response.ok === false || Object.hasOwn(response, 'error')) {
+    if (response.ok === false || Object.hasOwn(response, 'error') && !failureJobResponse(action, body, response)) {
       const reason = knownReleaseRefusal(response.error);
       throw fail(reason || '临时发布入口拒绝或未明确响应；请查询状态', reason ? refusalStatus(reason) : 503);
     }
@@ -291,7 +317,7 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
     const remote = response.remote;
     if (response.environment !== environment || !remote || remote.repository !== profile.repository || remote.branch !== profile.branch || !SHA.test(remote.head || '') || (expectedHead && remote.head !== expectedHead) || !Number.isFinite(response.expiresAt)) throw fail('服务器发布计划与检查源码不匹配', 503);
     if (['databaseMode', 'databasePreview', 'databaseForcePlan', 'databaseForcePreview'].some(key => Object.hasOwn(response, key))) throw fail('服务器发布计划包含未知数据库字段，请重新获取安全计划', 503);
-    if (environment === 'dev' && devMcpRequired && (response.capabilities?.devMcpRelease !== 2 || response.deploymentMode !== 'compose')) throw fail('服务器尚不支持 MCP Compose 配套发布，请管理员升级受控发布入口；本次未上传源码或提交发布。', 503);
+    if (environment === 'dev' && oaOnlyRequired && (response.capabilities?.oaOnlyRelease !== 1 || response.deploymentMode !== 'oa-only')) throw fail('服务器尚不支持 OA 独立发布，请管理员升级受控发布入口并完成迁移；本次未上传源码或提交任务。', 503);
     plans.set(response.planId, { environment, head: remote.head, expiresAt: response.expiresAt, restore: response.operation === 'restore' });
     if (plans.size > 100) plans.delete(plans.keys().next().value);
     return response;
@@ -327,16 +353,13 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
       const beforeStart = () => { submissionAttempted = true; };
       try {
         reportReleaseProgress(onProgress, 'authorizing');
-        const body = object(input, ['planId', 'confirmation', 'databaseRiskAccepted', 'mcpRestartAccepted']); id(body.planId); ensure();
+        const body = object(input, ['planId', 'confirmation', 'databaseRiskAccepted']); id(body.planId); ensure();
         if (body.confirmation !== true || body.databaseRiskAccepted !== true) throw fail('必须明确确认发布及数据库风险');
         // The remembered server plan determines authorization; browser cannot select it.
         const current = await getUser(); ensure();
         if (typeof current?.name !== 'string' || !current.name.trim() || (!team && !['dev', 'test'].some(environment => profile.allowedNames[environment].includes(current.name)))) throw fail('插件当前登录姓名不在发布授权名单', 403);
         const plan = plans.get(body.planId);
         if (!plan) throw fail('计划未在当前连接检查，请重新检查');
-        if (devMcpRequired && plan.environment === 'dev') {
-          if (body.mcpRestartAccepted !== true) throw fail('必须明确确认 MCP 重启和现有连接令牌失效风险');
-        } else if (body.mcpRestartAccepted !== undefined) throw fail('当前发布计划不接受 MCP 重启参数');
         // Reuse the just-read identity here; recheck after long source preparation.
         if (!team && !profile.allowedNames[plan.environment].includes(current.name)) throw fail('插件当前登录姓名不在发布授权名单', 403);
         if (plan.expiresAt <= Date.now() / 1000) throw fail('计划已过期，请重新检查');

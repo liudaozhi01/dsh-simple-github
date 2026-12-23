@@ -196,8 +196,10 @@ class BrokerTests(unittest.TestCase):
             def execute(stage,profile,action,body,user,uid,mysql):
                 self.assertEqual((stage/'build.py').read_text(),'# trusted build')
                 self.assertEqual((stage/'build.py').stat().st_mode & 0o777,0o600)
-                self.assertEqual((stage/'mcp-compose.py').read_text(),'# trusted database helper')
-                self.assertEqual((stage/'mcp-compose.py').stat().st_mode & 0o777,0o600)
+                self.assertFalse((stage/'mcp-compose.py').exists())
+                for name in ('database.py', 'schema-plan.py'):
+                    self.assertEqual((stage/name).read_text(),'# trusted database helper')
+                    self.assertEqual((stage/name).stat().st_mode & 0o777,0o600)
                 self.assertEqual(mysql,self.config['mysqlImage'])
                 self.assertEqual(user,'alice'); return {'planId':'a'*32}
             with patch.object(b,'Path',side_effect=path),patch.object(b,'ENGINE',engine),patch.object(b,'BUILD',helper),patch.object(b,'private'),patch.object(b.pwd,'getpwuid',return_value=SimpleNamespace(pw_name='alice')),patch.object(b,'execute',side_effect=execute):

@@ -62,6 +62,51 @@ def validate_request(data):
     return request
 
 
+def failure_job_response(request, result):
+    """A failed deployment is readable data, not an entry/protocol failure."""
+    allowed = {'jobId', 'environment', 'stage', 'createdAt', 'head', 'images', 'releaseId', 'actor',
+               'status', 'accepted', 'updatedAt', 'elapsedSeconds', 'activity', 'mcp', 'observed',
+               'database', 'errorCode', 'errorSummary', 'errorDetails', 'error', 'maintenance',
+               'readOnly', 'matchesRecordedImages', 'matchesRecordedCompose', 'matchesRecordedMcp',
+               'ok', 'deploymentProjectId', 'deploymentProtocolVersion', 'deploymentRepository',
+               'deploymentBranch', 'deploymentMode'}
+    if type(result) is dict and 'deploymentMode' in result and (result['deploymentMode'] != 'oa-only' or result.get('environment') != 'dev'):
+        return False
+    if request['action'] not in ('status', 'reconcile') or type(result) is not dict or not set(result) <= allowed:
+        return False
+    if 'ok' in result and result['ok'] is not True:
+        return False
+    if type(result.get('jobId')) is not str or not re.fullmatch('[a-f0-9]{32}', result['jobId']):
+        return False
+    if 'jobId' in request['body'] and result['jobId'] != request['body']['jobId']:
+        return False
+    if (result.get('environment') not in ('dev', 'test') or result.get('status') not in ('failed', 'uncertain')
+            or result.get('accepted') is not False or result.get('errorCode') not in
+            ('BUILD_FAILED', 'RELEASE_FAILED', 'DELIVERY_UNCERTAIN', 'DATABASE_RESTORED', 'DATABASE_RESTORE_FAILED')):
+        return False
+    summary = result.get('errorSummary')
+    if type(summary) is not str or not summary.strip() or len(summary) > 4096 or result.get('error') != summary:
+        return False
+    actor, stage = result.get('actor'), result.get('stage')
+    if (type(actor) is not str or not actor.strip() or len(actor) > 128 or re.search('[\x00-\x1f\x7f]', actor)
+            or type(stage) is not str or not stage or len(stage) > 80):
+        return False
+    if any(type(result.get(key)) is not int or not 0 <= result[key] <= 9007199254740991
+           for key in ('createdAt', 'updatedAt', 'elapsedSeconds')) or result['updatedAt'] < result['createdAt']:
+        return False
+    if 'head' in result and (type(result['head']) is not str or not re.fullmatch('[a-f0-9]{40}', result['head'])):
+        return False
+    if 'errorDetails' in result and (type(result['errorDetails']) is not list or len(result['errorDetails']) > 20
+            or any(type(detail) is not str or len(detail) > 4096 for detail in result['errorDetails'])):
+        return False
+    if 'maintenance' in result and type(result['maintenance']) is not bool:
+        return False
+    if request['action'] == 'reconcile' and (result.get('readOnly') is not True
+            or type(result.get('matchesRecordedImages')) is not bool or type(result.get('matchesRecordedCompose')) is not bool):
+        return False
+    return 'matchesRecordedMcp' not in result or type(result['matchesRecordedMcp']) is bool
+
+
 def main():
     try:
         project_id = installed_project_id()
@@ -71,7 +116,7 @@ def main():
         data = base64.b64decode(sys.argv[1], validate=True)
         if not data or len(data) > MAX_REQUEST:
             raise ValueError()
-        validate_request(data)  # Broker independently revalidates. Never import writable code.
+        request = validate_request(data)  # Broker independently revalidates. Never import writable code.
         metadata = os.lstat(endpoint)
         if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != 0 or stat.S_IMODE(metadata.st_mode) not in (0o660, 0o666):
             raise ValueError()
@@ -99,7 +144,7 @@ def main():
         if type(result) is not dict:
             raise ValueError()
         print(json.dumps(result, separators=(',', ':')))
-        return 1 if 'error' in result else 0
+        return 1 if 'error' in result and not failure_job_response(request, result) else 0
     except Exception:
         print('{"error":"Team release entry failed; query status before retrying start"}')
         return 1

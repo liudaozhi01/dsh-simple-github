@@ -40,6 +40,25 @@ class Tests(unittest.TestCase):
  def tearDown(self):self.tmp.cleanup()
  def build(self,pin=PIN):return m.build(self.release,self.repo,HEAD,'d'*32,PIN,mcp_python_image=pin)
  def context(self):return next(self.release.stage.glob('build-*'))/'mcp'
+ def test_oa_only_skips_payload_exporter_contract_and_mcp_image(self):
+  self.release.oa_only=True
+  (self.source/'backend_contract_snapshot.json').write_text('invalid snapshot')
+  (self.source/'oa_mcp.py').write_text('invalid python!')
+  tests=pathlib.Path('src/test/java/com/xinglian/oa');package=self.repo/'backend'/tests;package.mkdir(parents=True)
+  for name in ['McpContractExportTest.java','OtherTest.java','service/McpContractExportTest.java']:
+   path=package/name;path.parent.mkdir(exist_ok=True);path.write_text(name)
+  self.assertEqual(set(self.build(None)),{'api','web'})
+  work=self.context().parent
+  self.assertTrue((package/'McpContractExportTest.java').is_file())
+  self.assertFalse((work/'backend'/tests/'McpContractExportTest.java').exists())
+  for name in ['OtherTest.java','service/McpContractExportTest.java']:
+   self.assertEqual((work/'backend'/tests/name).read_text(),name)
+  self.assertFalse((work/'web/integrations/oa-personnel-mcp').exists())
+  self.assertFalse((work/'backend/team-mcp-transport.json').exists());self.assertFalse(self.context().exists())
+  commands=[a for a,e in self.release.calls];self.assertFalse(any('mcp-backend-contract' in arg for a in commands for arg in a))
+  command=next(a[-1] for a in commands if a[0]=='create')
+  self.assertIn('-DskipTests package;',command);self.assertNotIn('mcp',command.lower())
+  self.assertEqual(set(self.release.images),{'api','web'})
  def test_three_images_share_head_and_minimal_six_file_bundle(self):
   self.assertEqual(set(self.build()),{'api','web','mcp'})
   context=self.context();self.assertEqual({p.name for p in context.iterdir()},{*m.MCP_FILES.values(),'manifest.json','Dockerfile'})
@@ -88,5 +107,5 @@ unittest.main(argv=['fixture'])
 test('Compose MCP image bundle uses source-only parsing and immutable provenance (fake Docker)', () => {
   const result = spawnSync('python3', ['-I', '-c', fixture], { cwd: root, encoding: 'utf8', timeout: 30000 });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stderr, /Ran 7 tests/);
+  assert.match(result.stderr, /Ran 8 tests/);
 });

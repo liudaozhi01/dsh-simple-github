@@ -6,8 +6,8 @@ release supplies stage, profile_id, config[baseImages/docker], run(argv, cwd=Non
 extra=None, timeout=...), inspect_images(images), and an outer exclusive build lock.
 mysql_image is a root-reviewed MySQL 8+ digest, never a client/profile override.
 Root-approved dev policy packages with -DskipTests by default; compiler failures
-still fail closed. Legacy OA additionally exports compiled MCP contracts without
-starting a database. Only explicit operator/regression run_tests=True starts MySQL.
+still fail closed. Only legacy paired builds export compiled MCP contracts.
+Only explicit operator/regression run_tests=True starts MySQL.
 No deployment, Docker socket mount, host source bind, or prune.
 """
 import ast
@@ -82,15 +82,22 @@ def _contract_data(data):
     return value
 
 
-def _copy(source, target, frontend=False):
+def _copy(source, target, frontend=False, oa_only=False):
     """Copy data only into a private context; never run source on the host."""
     excluded = {'.git', 'node_modules', 'target', 'dist'}
     if frontend:
         excluded.update({'backend', '.github', 'docs'})
     def ignore(directory, names):
-        return [n for n in names if n in excluded or n == '.dockerignore'
-                or n.startswith('.env') or n in {'.npmrc', 'settings.xml'}
-                or n.endswith(('.pem', '.key'))]
+        skipped = [n for n in names if n in excluded or n == '.dockerignore'
+                   or n.startswith('.env') or n in {'.npmrc', 'settings.xml'}
+                   or n.endswith(('.pem', '.key'))]
+        if oa_only:
+            relative = Path(directory).relative_to(source)
+            if frontend and relative == Path('integrations'):
+                skipped.append('oa-personnel-mcp')
+            if not frontend and relative == Path('src/test/java/com/xinglian/oa'):
+                skipped.append('McpContractExportTest.java')
+        return skipped
     shutil.copytree(source, target, ignore=ignore)
 
 
@@ -107,7 +114,9 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False, mcp_python_
     for path in repo.rglob('*'):
         require(not path.is_symlink() and (path.is_file() or path.is_dir()),
                  'Only regular source files/directories permitted')
-    mcp_enabled = getattr(release, 'broker', False) and getattr(release, 'project_id', None) is None
+    oa_broker = getattr(release, 'broker', False) and getattr(release, 'project_id', None) is None
+    oa_only = oa_broker and getattr(release, 'oa_only', False) is True
+    mcp_enabled = oa_broker and not oa_only
     if mcp_enabled:
         require(type(mcp_python_image) is str and PIN.fullmatch(mcp_python_image),
                 'Administrator-reviewed MCP Python 3.11+ slim digest required')
@@ -158,7 +167,9 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False, mcp_python_
               '--log-driver', 'none']
     try:
         backend = work / 'backend'
-        _copy(repo / 'backend', backend)
+        # -DskipTests still compiles test sources. Omit only the standalone MCP
+        # exporter from this private build context, never the original checkout.
+        _copy(repo / 'backend', backend, oa_only=oa_only)
         if mcp_enabled:
             actions = {}
             for name, contract in snapshot['actions'].items():
@@ -283,7 +294,7 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False, mcp_python_
                        'WORKDIR /app\nCOPY --chown=10001:10001 app.jar /app/app.jar\n'
                        'USER 10001:10001\nENTRYPOINT ["java","-jar","/app/app.jar"]\n', 'api')
         frontend = work / 'web'
-        _copy(repo, frontend, frontend=True)
+        _copy(repo, frontend, frontend=True, oa_only=oa_only)
         # Only these reviewed public dictionaries are imported by the frontend.
         # Never copy arbitrary backend data, source, configuration or secrets.
         for name in ('oa-regions.json', 'operation-log-labels.json'):
