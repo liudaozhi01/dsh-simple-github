@@ -1,5 +1,5 @@
-import {errorFeedback} from './error-feedback.js';
-import {schemaReviewMessage} from './schema-review-message.js';
+import {errorFeedback,pushFailureMessage} from './error-feedback.js?v=0.15.41';
+import {schemaReviewMessage} from './schema-review-message.js?v=0.15.41';
 export function renderSchemaRefusal(text,make,disclose){
  const marker='数据库结构差异需要人工审查，未执行 SQL、未删除数据。';
  const start=typeof text==='string'?text.indexOf(marker):-1;
@@ -223,9 +223,11 @@ export function mount(root,options={}){
   // and recovery remain environment safety conditions that block test writes.
   const databaseBlocked=job=>job?.maintenance===true||(job?.maintenance!==false&&(['db-maintenance','db-restoring','db-restore-failed','db-review-required'].includes(job?.stage)||['maintenance','restoring','restore-failed'].includes(job?.database?.status)))||migrationUnsafe(job?.database?.retryStatus)||migrationUnsafe(migrationSummary(job)?.retryStatus)||migrationUnsafe(migrationSummary(job)?.status)||migrationViews.get(job?.jobId)?.uncertain===true;
    const preDdlFailure=job=>job?.status==='failed'&&['db-maintenance','db-backup','db-backup-verify','db-backup-cleanup'].includes(job?.stage)&&!job?.database?.status&&!job?.database?.migration&&!job?.database?.retryStatus;
-   const remoteBlocked=(environment='test',newPublish=false)=>environment==='test'&&[dockerJob,...remoteHistory].some(job=>job?.environment==='test'&&databaseBlocked(job)&&!(newPublish&&preDdlFailure(job)));
-   const stageNames={'db-review-required':'原库变更待核对（未备份）','db-preflight':'数据库发布前检查','db-maintenance':'进入数据库维护','db-backup':'备份 test 数据库','db-backup-verify':'校验数据库备份','db-backup-cleanup':'清理过期数据库备份','db-migrating':'同步数据库结构','db-restoring':'恢复 test 数据库','db-restored':'数据库已恢复（发布失败）','db-restore-failed':'数据库恢复失败（维护中，禁止重试）',preparing:'准备源码',uploading:'上传源码',pending:'等待服务器',building:'服务器编译',applying:'更新服务',deploying:'更新服务',checking:'健康检查',health:'健康检查','awaiting-acceptance':'部署成功',accepted:'业务验收已登记',failed:'部署失败',uncertain:'结果待核对',ready:'部署成功'};
-  function jobLabel(job){if(job?.stage==='db-review-required')return stageNames[job.stage];if(['pending','running','uncertain'].includes(job?.status)){if(job.activity?.state==='interrupted')return '上次发布已中断，待核对';if(job.activity?.state==='active')return (job.actor||'其他成员')+'正在发布 · '+(stageNames[job.stage]||'服务器执行');return job.status==='uncertain'?'发布结果待核对':'服务器记录：'+(stageNames[job.stage]|| (job.status==='pending'?'等待服务器':'执行中'));}if(job?.accepted||job?.status==='delivered')return '部署成功';if(job?.status==='failed')return '部署失败 · '+(stageNames[job.stage]||job.stage||'服务器执行');if(job?.status==='uncertain')return '结果待核对';return stageNames[job?.stage]||({delivered:'部署成功',accepted:'业务验收已登记',failed:'部署失败',uncertain:'结果待核对',running:'服务器执行中',pending:'等待服务器'}[job?.status])||'等待状态';}
+   const unresolvedDevMcp=()=>{const jobs=[dockerJob,...remoteHistory].filter(job=>job?.environment==='dev').sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));return jobs[0]?.status==='uncertain'&&Boolean(jobs[0]?.mcp);};
+    const remoteBlocked=(environment='test',newPublish=false)=>environment==='dev'?(newPublish&&unresolvedDevMcp()):environment==='test'&&[dockerJob,...remoteHistory].some(job=>job?.environment==='test'&&databaseBlocked(job)&&!(newPublish&&preDdlFailure(job)));
+    const stageNames={'db-review-required':'原库变更待核对（未备份）','db-preflight':'数据库发布前检查','db-maintenance':'进入数据库维护','db-backup':'备份 test 数据库','db-backup-verify':'校验数据库备份','db-backup-cleanup':'清理过期数据库备份','db-migrating':'同步数据库结构','db-restoring':'恢复 test 数据库','db-restored':'数据库已恢复（发布失败）','db-restore-failed':'数据库恢复失败（维护中，禁止重试）','mcp-preflight':'检查 MCP 配套发布','mcp-preparing':'核对 MCP 配套产物','mcp-applying':'更新 MCP 服务','mcp-health':'核验 MCP 运行版本',preparing:'准备源码',uploading:'上传源码',pending:'等待服务器',building:'服务器编译',applying:'更新服务',deploying:'更新服务',checking:'健康检查',health:'健康检查','awaiting-acceptance':'部署成功',accepted:'业务验收已登记',failed:'部署失败',uncertain:'结果待核对',ready:'部署成功'};
+   const mcpPairMatches=job=>Boolean(job?.mcp?.deploymentMode==='compose'&&job.mcp.status==='verified'&&job.mcp.head===job.head&&/^sha256:[a-f0-9]{64}$/.test(job.mcp.imageId||'')&&/^[a-f0-9]{64}$/.test(job.mcp.bundleSha256||'')&&job.images?.mcp===job.mcp.imageId);
+   function jobLabel(job){if(job?.environment==='dev'&&job?.status==='delivered'&&!mcpPairMatches(job))return 'MCP 配套验收未通过';if(job?.stage==='db-review-required')return stageNames[job.stage];if(['pending','running','uncertain'].includes(job?.status)){if(job.activity?.state==='interrupted')return '上次发布已中断，待核对';if(job.activity?.state==='active')return (job.actor||'其他成员')+'正在发布 · '+(stageNames[job.stage]||'服务器执行');return job.status==='uncertain'?'发布结果待核对':'服务器记录：'+(stageNames[job.stage]|| (job.status==='pending'?'等待服务器':'执行中'));}if(job?.accepted||job?.status==='delivered')return '部署成功';if(job?.status==='failed')return '部署失败 · '+(stageNames[job.stage]||job.stage||'服务器执行');if(job?.status==='uncertain')return '结果待核对';return stageNames[job?.stage]||({delivered:'部署成功',accepted:'业务验收已登记',failed:'部署失败',uncertain:'结果待核对',running:'服务器执行中',pending:'等待服务器'}[job?.status])||'等待状态';}
   function rememberRemote(job){if(!job?.jobId)return;dockerJob=job;remoteHistory=[job,...remoteHistory.filter(x=>x.jobId!==job.jobId)].slice(0,20);}
   function scheduleRemote(){clearTimeout(remoteTimer);if(!disposed&&['remote','recovery'].includes(activeView)&&(remotePending(dockerJob)||remoteHistory.some(remotePending)||remoteUncertain||remoteFailures>0)&&remoteFailures<5)remoteTimer=setTimeout(()=>void refreshRemote(),3000);}
   async function recoverPreparation(){
@@ -272,10 +274,10 @@ export function mount(root,options={}){
      const version=plan.head||plan.remote?.head;
      const impact=environment==='test'
       ?'复用 dev 镜像，不复制 dev 业务数据。\n无全库备份：按 dev 快照同步 test 库结构，保留兼容数据。未迁入的记录保留，之后可修正补导。'
-      :'下载并上传 GitHub 源码，由服务器编译部署。';
+       :'下载并上传 GitHub 同一提交的源码，由服务器编译前端、后端和 MCP，并在同一套 Compose 中发布。\nMCP 容器更新可能重启；重启后现有连接令牌失效，需要重新登录连接。';
      if(!confirm('发布到 '+environment+'？\n版本：'+(version?version.slice(0,12):'与成功 dev 一致')+'\n'+impact+'\n启动时可能更新数据库；回退程序不会撤销数据库变更。'))return;
     remotePriorJob=dockerJob?.jobId||null;remoteSubmittedAt=Math.floor(Date.now()/1000);remotePhase=environment==='dev'?'正在准备 dev 源码（本机不编译）':'正在提交 test 同镜像发布';render();
-    try{const result=await submitRemoteStart({planId:plan.planId,confirmation:true,databaseRiskAccepted:true});if(disposed)return;rememberRemote(result);acceptedJobId=result?.jobId||null;}
+     try{const result=await submitRemoteStart({planId:plan.planId,confirmation:true,databaseRiskAccepted:true,...(environment==='dev'?{mcpRestartAccepted:true}:{})});if(disposed)return;rememberRemote(result);acceptedJobId=result?.jobId||null;}
     catch(error){if(error.code==='RELEASE_PREPARATION_RUNNING'&&await recoverPreparation())return;if(notSubmitted(error)){remoteUncertain=false;remoteSubmissionError='发布未启动，尚未提交服务器任务：'+error.message;remoteProblem=remoteSubmissionError;return;}remoteUncertain=true;remoteSubmissionError=error.message;remoteProblem='提交未确认。请先核对状态，勿重复发布。';}
    }catch(error){if(!disposed)remoteProblem='发布未启动：'+error.message;}finally{if(!preparationRecovered)remotePhase='';if(!disposed){render();scheduleRemote();}}
   }
@@ -283,14 +285,15 @@ export function mount(root,options={}){
     if(!oaAvailable())return;
    if(!canManageRelease())return;
    if(inFlight()||remoteBlocked(job.environment))return;
+   if(job.environment==='dev'&&!mcpPairMatches(job))return;
    if(await recoverPreparation()){render();return;}
    const environment=job.environment;preparation=null;++preparationEpoch;remotePhase='正在核对 '+environment+' 历史镜像';remoteProblem='';render();
    try{
     const plan=await api('/docker-restore',{environment,jobId:job.jobId});if(disposed)return;
     if(!plan.planId)throw new Error('服务器没有返回有效恢复计划');
-     if(!confirm('恢复 '+environment+' 到 '+(job.head?.slice(0,12)||'版本待核对')+'？\n原发布人：'+(job.actor||'服务器记录')+'\n只切换 '+environment+' 的历史镜像，不重新编译，不影响另一环境。\n数据库变更不会自动撤销；旧程序可能不兼容当前数据库。'))return;
+      if(!confirm('恢复 '+environment+' 到 '+(job.head?.slice(0,12)||'版本待核对')+'？\n原发布人：'+(job.actor||'服务器记录')+'\n切换 '+environment+' 的历史镜像，不重新编译，不影响另一环境。'+(environment==='dev'?'\n在同一套 Compose 中恢复该版本的配套 MCP 镜像；容器重启后现有连接令牌失效，需要重新登录连接。':'')+'\n数据库变更不会自动撤销；旧程序可能不兼容当前数据库。'))return;
     remotePriorJob=dockerJob?.jobId||null;remoteSubmittedAt=Math.floor(Date.now()/1000);remotePhase='正在提交 '+environment+' 版本恢复';render();
-    try{const result=await submitRemoteStart({planId:plan.planId,confirmation:true,databaseRiskAccepted:true});if(disposed)return;rememberRemote(result);acceptedJobId=result?.jobId||null;}
+     try{const result=await submitRemoteStart({planId:plan.planId,confirmation:true,databaseRiskAccepted:true,...(environment==='dev'?{mcpRestartAccepted:true}:{})});if(disposed)return;rememberRemote(result);acceptedJobId=result?.jobId||null;}
     catch(error){if(error.code==='RELEASE_PREPARATION_RUNNING'&&await recoverPreparation())return;if(notSubmitted(error)){remoteUncertain=false;remoteSubmissionError='恢复未启动，尚未提交服务器任务：'+error.message;remoteProblem=remoteSubmissionError;return;}remoteUncertain=true;remoteSubmissionError=error.message;remoteProblem='恢复提交未确认。请先核对状态，勿重复恢复。';}
    }catch(error){if(!disposed)remoteProblem='恢复未启动：'+error.message;}finally{if(!preparationRecovered)remotePhase='';if(!disposed){render();scheduleRemote();}}
   }
@@ -364,11 +367,12 @@ export function mount(root,options={}){
     const box=section('远程部署','remote');box.className+=' sg-remote-deploy';
     const recovery=section('历史镜像恢复','recovery');
     const dev=button('发布 dev',()=>publishRemote('dev'),true),test=button('发布 test',()=>publishRemote('test'));
-    if(inFlight()){dev.disabled=true;test.disabled=true;}
+     if(inFlight()){dev.disabled=true;test.disabled=true;}
+     if(remoteBlocked('dev',true))dev.disabled=true;
     if(remoteBlocked('test',true))test.disabled=true;
     const environments=el('div',undefined,'sg-environments');
      const columns=el('div',undefined,'sg-console-columns');columns.setAttribute('aria-hidden','true');columns.append(el('span','环境'),el('span','最近成功部署'),el('span','操作'));environments.append(columns);
-    const help=disclosure('release-help');help.className='sg-utility';help.append(el('summary','发布规则'),el('p','dev 可由团队 SSH 成员发布；test 仅指定管理员可发布。两环境数据库独立。','sg-muted'),el('p','test 不做全库备份，直接同步 test 原库为 dev 完整结构并保留兼容数据；待处理行不阻止发布，保留记录与安全原因，人工修正后补导。','sg-warning'),el('p','镜像恢复只切换程序，不回退数据库。','sg-muted'));
+     const help=disclosure('release-help');help.className='sg-utility';help.append(el('summary','发布规则'),el('p','dev 可由团队 SSH 成员发布；test 仅指定管理员可发布。两环境数据库独立。','sg-muted'),el('p','dev 同时发布系统与配套 MCP，两者核验通过才算交付。MCP 重启后需要重新登录连接。','sg-muted'),el('p','test 不做全库备份，直接同步 test 原库为 dev 完整结构并保留兼容数据；待处理行不阻止发布，保留记录与安全原因，人工修正后补导。','sg-warning'),el('p','历史恢复不回退数据库；dev 恢复还需完整的 MCP 配套快照。','sg-muted'));
     const recordedJob=dockerJob&&!priorDeploymentIds.has(dockerJob.jobId)?dockerJob:null;
      const activeJob=[recordedJob,...remoteHistory].find(remoteActive);
      const liveJob=!remotePhase&&!remoteProblem&&!remoteUncertain?activeJob:null;
@@ -388,7 +392,8 @@ export function mount(root,options={}){
     if(remoteUncertain&&!remoteProblem)status.append(el('p','提交结果待核对，请勿重复操作。','sg-warning'));
     const beforeSchemaFailure=!remotePhase&&visibleJob?.environment==='test'&&preDdlFailure(visibleJob)&&!remoteActive(visibleJob)&&!priorDeploymentIds.size&&remoteBlocked()&&!remoteBlocked('test',true);
      if(beforeSchemaFailure)status.append(el('p','上次发布在修改库结构前失败。可重新申请发布，服务器会再次检查。','sg-warning'));
-    if(remoteBlocked('test',true))status.append(el('p','test 仍在数据库维护中。发布和恢复已暂停，请联系管理员。','sg-warning'));
+     if(remoteBlocked('test',true))status.append(el('p','test 仍在数据库维护中。发布和恢复已暂停，请联系管理员。','sg-warning'));
+     if(unresolvedDevMcp())status.append(el('p','dev 与 MCP 的上次切换结果待核对，请勿重复发布。先重新核对状态，必要时由管理员确认恢复配套历史版本。','sg-warning'));
     if(!remotePhase&&!remoteProblem&&!remoteUncertain&&!liveJob&&!preparation&&!remoteLoaded)status.append(el('p','正在读取服务器状态…','sg-muted'));
      if(!hasCurrent&&!remoteProblem&&remoteLoaded&&!visibleJob&&!remoteHistory.length)status.append(el('p','暂无部署记录。','sg-muted'));
     // Historical status never drives a progress bar or masquerades as an active job.
@@ -398,6 +403,14 @@ export function mount(root,options={}){
     if(visibleJob&&jobCard){
      if(!liveJob)jobCard.append(el('strong',(visibleJob.environment||'dev')+' · '+jobLabel(visibleJob)));
       jobCard.append(row(fact('版本',visibleJob.head?.slice(0,12)||'—'),fact('发布人',visibleJob.actor||visibleJob.user||'服务器记录'),fact('时间',visibleJob.createdAt?new Date(visibleJob.createdAt*1000).toLocaleString():'时间待确认')));
+      if(visibleJob.environment==='dev'){
+       const mcp=visibleJob.mcp;
+       if(mcp){const labels={prepared:'产物已核对',applying:'正在更新',verified:'运行版本已核验',uncertain:'结果待核对',failed:'未通过'};jobCard.append(row(fact('MCP 版本',typeof mcp.head==='string'?mcp.head.slice(0,12):'—'),fact('MCP 状态',mcp.deploymentMode==='compose'?(labels[mcp.status]||'待核对'):'旧版独立服务记录')));
+        if(mcp.deploymentMode==='compose'&&typeof mcp.imageId==='string')jobCard.append(row(fact('MCP 镜像',mcp.imageId.slice(0,19))));
+        if(mcp.reconnectRequired)jobCard.append(el('p',mcp.status==='verified'?'MCP 运行版本已核验，原连接令牌已失效；请重新登录连接。':'MCP 已请求重启，原连接令牌可能失效；请重新登录连接。','sg-warning'));
+        if(mcp.authAcceptance==='pending-reconnect')jobCard.append(el('p',mcp.reconnectRequired?'运行版本核验不包含登录后的业务验收；重新连接后请核对 MCP 专用会话。':'运行版本核验不包含登录后的业务验收；请核对 MCP 专用会话。','sg-muted'));
+       }else jobCard.append(el('p','该历史记录未包含 MCP 配套验收信息。','sg-muted'));
+      }
      if(['pending','running','uncertain'].includes(visibleJob.status)&&visibleJob.activity?.state!=='active'&&visibleJob.activity?.state!=='interrupted')jobCard.append(el('p',visibleJob.activity?'未确认进程仍在执行。':'服务器不支持进程核验。','sg-muted'));
      if(typeof visibleJob.elapsedSeconds==='number')jobCard.append(el('p','耗时 '+Math.round(visibleJob.elapsedSeconds)+' 秒','sg-muted'));
      if(visibleJob.stage==='db-restored'||visibleJob.database?.status==='restored')jobCard.append(el('p','test 数据库已恢复，发布仍失败。','sg-warning'));
@@ -407,13 +420,13 @@ export function mount(root,options={}){
     const diagnostics=el('div',undefined,'sg-diagnostics');
     if(visibleJob||remoteSubmissionError){
      const detail=disclosure('release-diagnostics');detail.className='sg-utility';detail.append(el('summary','排查信息'));
-     const info=JSON.stringify({...(visibleJob?{jobId:visibleJob.jobId,environment:visibleJob.environment,head:visibleJob.head,status:visibleJob.status,stage:visibleJob.stage,activity:visibleJob.activity,database:diagnosticDatabase(visibleJob.database),errorCode:visibleJob.errorCode,errorSummary:visibleJob.errorSummary,errorDetails:visibleJob.errorDetails}:{}),...(remoteSubmissionError?{submissionError:remoteSubmissionError,submissionUncertain:remoteUncertain,priorJobId:remotePriorJob,submittedAt:remoteSubmittedAt}:{})},null,2);
+      const info=JSON.stringify({...(visibleJob?{jobId:visibleJob.jobId,environment:visibleJob.environment,head:visibleJob.head,status:visibleJob.status,stage:visibleJob.stage,activity:visibleJob.activity,database:diagnosticDatabase(visibleJob.database),mcp:visibleJob.mcp?{head:visibleJob.mcp.head,status:visibleJob.mcp.status,manifestSha256:visibleJob.mcp.manifestSha256,reconnectRequired:visibleJob.mcp.reconnectRequired,authAcceptance:visibleJob.mcp.authAcceptance}:undefined,errorCode:visibleJob.errorCode,errorSummary:visibleJob.errorSummary,errorDetails:visibleJob.errorDetails}:{}),...(remoteSubmissionError?{submissionError:remoteSubmissionError,submissionUncertain:remoteUncertain,priorJobId:remotePriorJob,submittedAt:remoteSubmittedAt}:{})},null,2);
      detail.append(el('pre',info),button('复制排查信息',async()=>{if(!globalThis.navigator?.clipboard?.writeText)throw new Error('剪贴板不可用，请展开排查信息手动复制。');await navigator.clipboard.writeText(info);message('排查信息已复制。');}));diagnostics.append(detail);
     }
     if(remoteProblem||remoteUncertain||ownPending()||visibleJob?.status==='uncertain')diagnostics.append(button('重新核对状态',async()=>{if(!remoteUncertain&&visibleJob?.jobId)rememberRemote(await api('/docker-reconcile',{jobId:visibleJob.jobId}));remoteFailures=0;await refreshRemote();}));
     const versionsByEnvironment=[];
     for(const environment of ['dev','test']){
-     const jobs=remoteHistory.filter(job=>job.environment===environment&&job.status==='delivered'&&job.head),latest=jobs[0];
+      const jobs=remoteHistory.filter(job=>job.environment===environment&&job.status==='delivered'&&job.head),latest=jobs[0];
      const entry=el('div',undefined,'sg-environment');
       const identity=el('div',undefined,'sg-console-identity');
       const mark=el('span',environment==='dev'?'D':'T','sg-env-mark sg-env-'+environment);mark.setAttribute('aria-hidden','true');
@@ -421,7 +434,7 @@ export function mount(root,options={}){
       const release=el('div',undefined,'sg-environment-release');
       release.append(el('span','最近成功部署','sg-console-mobile-label'));
       if(latest){
-       const version=el('div',undefined,'sg-console-version');version.append(el('code',latest.head.slice(0,12)),el('span','成功','sg-console-success'));release.append(version);
+        const version=el('div',undefined,'sg-console-version');const paired=environment!=='dev'||mcpPairMatches(latest);version.append(el('code',latest.head.slice(0,12)),el('span',paired?'成功':latest.mcp?'旧版记录／配套待核对':'仅系统（旧记录）',paired?'sg-console-success':'sg-muted'));release.append(version);
        const meta=[latest.createdAt?new Date(latest.createdAt*1000).toLocaleString('zh-CN',{hour12:false}):'时间待确认',latest.actor||'服务器记录'];
        if(Number.isFinite(latest.elapsedSeconds))meta.push(Math.round(latest.elapsedSeconds)+' 秒');
        release.append(el('span',meta.join(' · '),'sg-console-meta'));
@@ -434,13 +447,13 @@ export function mount(root,options={}){
       if(environment==='test'&&remoteBlocked('test')&&!remoteBlocked('test',true))versions.append(el('p','上次 test 任务需核对。镜像恢复暂不可用。','sg-warning'));
      const history=disclosure('release-history-'+environment);history.className='sg-release-history';history.append(el('summary',environment+' 版本历史（'+jobs.length+'）'));
      if(!jobs.length)history.append(el('p','暂无可恢复的成功镜像。','sg-muted'));
-     for(const job of jobs){const entry=el('div',undefined,'sg-release-history-row');const restore=button('恢复到此版本',()=>restoreRemote(job));restore.disabled=state.busy||inFlight()||remoteBlocked(environment);const info=el('div',undefined,'sg-release-history-info');info.append(el('code',job.head.slice(0,12),'sg-release-version'),el('span',job.actor||'服务器记录','sg-release-actor'),el('time',job.createdAt?new Date(job.createdAt*1000).toLocaleString('zh-CN',{hour12:false}):'时间待确认','sg-release-time'));entry.append(info);if(canManageRelease())entry.append(restore);history.append(entry);}
+      for(const job of jobs){const entry=el('div',undefined,'sg-release-history-row');const restore=button('恢复到此版本',()=>restoreRemote(job));restore.disabled=state.busy||inFlight()||remoteBlocked(environment)||(environment==='dev'&&!mcpPairMatches(job));const info=el('div',undefined,'sg-release-history-info');info.append(el('code',job.head.slice(0,12),'sg-release-version'),el('span',job.actor||'服务器记录','sg-release-actor'),el('time',job.createdAt?new Date(job.createdAt*1000).toLocaleString('zh-CN',{hour12:false}):'时间待确认','sg-release-time'));if(environment==='dev'&&!mcpPairMatches(job))info.append(el('span','无 Compose MCP 配套镜像，不能联合恢复','sg-muted'));entry.append(info);if(canManageRelease())entry.append(restore);history.append(entry);}
      versions.append(history);versionsByEnvironment.push(versions);
     }
     const recoveryView=activeView==='recovery';
-     if(hasCurrent||remoteProblem||preparation||beforeSchemaFailure||remoteBlocked('test',true)||!remoteLoaded||(!visibleJob&&!remoteHistory.length)) (recoveryView?recovery:box).append(status);
+      if(hasCurrent||remoteProblem||preparation||beforeSchemaFailure||remoteBlocked('test',true)||unresolvedDevMcp()||!remoteLoaded||(!visibleJob&&!remoteHistory.length)) (recoveryView?recovery:box).append(status);
      box.append(environments);
-     if(!recoveryView&&record&&(visibleJob.status!=='delivered'||!remoteHistory.some(j=>j.jobId===visibleJob.jobId))) box.append(record);
+      if(!recoveryView&&record&&(visibleJob.status!=='delivered'||!remoteHistory.some(j=>j.jobId===visibleJob.jobId)||(visibleJob.environment==='dev'&&visibleJob.mcp))) box.append(record);
     const testJob=remoteHistory.find(job=>job.environment==='test');
     const utilities=disclosure('release-tools');utilities.className='sg-release-tools';utilities.append(el('summary','部署详情与工具'));
      if(testJob){const migration=safeMigration(migrationSummary(testJob));const actionable=migration?.pending>0||migrationUnsafe(migration?.retryStatus)||migrationUnsafe(migration?.status)||migrationUnsafe(testJob.database?.retryStatus);const reports=actionable?el('div',undefined,'sg-migration-callout'):utilities;renderMigration(reports,testJob);if(actionable)box.append(reports);}
@@ -614,7 +627,7 @@ export function mount(root,options={}){
     }
     state.pushResult={text:result.conflict?`整合最新 ${branch} 时发现冲突，未写回开发目录，也未推送：`+result.files.join('、')+'。':result.needsReview?`已整合远程更新，尚未推送。请先查看差异并自测，再推送。${afterPush}`:`已推送到共用 ${branch}。`,failed:Boolean(result.conflict)};
     try{await inspect();if(result.conflict)await notifyConflict(result,sid);}catch(error){state.pushResult={text:state.pushResult.text+' 刷新失败：'+error.message,failed:true};}
-   }catch(error){state.pushResult={text:'推送未确认完成，本地提交可能已保存：'+error.message,failed:true};try{await inspect();}catch{}}finally{state.pushing=false;}
+   }catch(error){state.pushResult={text:pushFailureMessage(error),failed:true};try{await inspect();}catch{}}finally{state.pushing=false;}
   },hasChanges||known&&ahead>0);
   submit.disabled=state.busy||!canPush;
   action.append(row(submit));

@@ -14,12 +14,14 @@ import { createDockerPreview } from './docker-preview.js';
 import { createTemporaryReleaseClient } from './temporary-release-client.js';
 import { createLocalSourceBundle } from './local-source-bundle.js';
 import { createReleaseProgress } from './release-progress.js';
-export const inject = ['webServer'];
+import { createGithubIdentityTool } from './identity-tool.js';
+export const inject = ['webServer', 'tools'];
 export function apply(ctx, config = {}) {
   // Trusted startup capability only; never read runtime/config from HTTP input.
   const projectPath = fileURLToPath(new URL('./github-project.json', import.meta.url));
   const project = githubProjectConfig(JSON.parse(readFileSync(projectPath, 'utf8')));
   const service = createService({ repository:project.repository, branch:project.branch, cloneMode:project.cloneMode, cloneBranch:project.cloneBranch });
+  ctx.effect(() => ctx.tools.register(createGithubIdentityTool(service)));
   const configStore = createGithubConfigStore({path:projectPath, activeConfig:project, getUser:async () => (await service.route('status')).user});
   const oaProject = project.repository.toLowerCase() === 'ssal-team/xian-oa' && project.branch === 'dev';
   const getUser = async () => (await service.route('status')).user;

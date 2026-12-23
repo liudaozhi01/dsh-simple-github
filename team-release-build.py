@@ -1,13 +1,16 @@
 """Broker-only server build. Standard library; load explicitly with importlib under -I.
 
-Contract: build(release, repo, head, job_id, mysql_image, run_tests=False) -> {api, web} IDs.
+Contract: build(release, repo, head, job_id, mysql_image, run_tests=False,
+                mcp_python_image=None) -> {api, web[, mcp]} IDs.
 release supplies stage, profile_id, config[baseImages/docker], run(argv, cwd=None,
 extra=None, timeout=...), inspect_images(images), and an outer exclusive build lock.
 mysql_image is a root-reviewed MySQL 8+ digest, never a client/profile override.
 Root-approved dev policy packages with -DskipTests by default; compiler failures
-still fail closed. Only explicit operator/regression run_tests=True starts MySQL.
+still fail closed. Legacy OA additionally exports compiled MCP contracts without
+starting a database. Only explicit operator/regression run_tests=True starts MySQL.
 No deployment, Docker socket mount, host source bind, or prune.
 """
+import ast
 import hashlib
 import json
 import re
@@ -20,11 +23,63 @@ PIN = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._/:\-]*@sha256:[a-f0-9]{64}')
 ID = re.compile(r'sha256:[a-f0-9]{64}')
 CID = re.compile(r'[a-f0-9]{64}')
 LABEL = 'io.xian.team-release.build'
+MAX_CONTRACT = 16 * 1024 * 1024
+MCP_FILES = {
+    'remote_mcp.py': 'remote_https.py', 'oa_mcp.py': 'oa_mcp.py',
+    'system_actions.py': 'system_actions.py',
+    'backend_contract_runtime.py': 'backend_contract_runtime.py',
+    'backend_contract_snapshot.json': 'backend_contract_snapshot.json',
+}
+
+
+def _encoded(value):
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'),
+                       ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+
+
+def _mcp_payload(repo):
+    payload = {}
+    for source, target in MCP_FILES.items():
+        path = repo / 'integrations/oa-personnel-mcp' / source
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 8 * 1024 * 1024,
+                'Invalid MCP source file')
+        data = path.read_bytes()
+        require(len(data) <= 8 * 1024 * 1024, 'MCP source file too large')
+        if target.endswith('.py'):
+            ast.parse(data, filename=source, feature_version=(3, 11))
+        payload[target] = data
+    return payload
 
 
 def require(value, message):
     if not value:
         raise RuntimeError(message)
+
+
+def _contract(path):
+    """Read bounded JSON data, never import code from the uploaded checkout."""
+    metadata = path.lstat()
+    require(stat.S_ISREG(metadata.st_mode) and 0 < metadata.st_size <= MAX_CONTRACT,
+            'Invalid MCP contract artifact')
+    return _contract_data(path.read_bytes())
+
+
+def _contract_data(data):
+    require(0 < len(data) <= MAX_CONTRACT, 'Invalid MCP contract artifact')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, 'Duplicate MCP contract field')
+            result[key] = value
+        return result
+    value = json.loads(data.decode('utf-8'), object_pairs_hook=unique,
+                       parse_constant=lambda _: require(False, 'Invalid MCP contract number'))
+    require(type(value) is dict and type(value.get('formatVersion')) is int and value['formatVersion'] == 1
+            and type(value.get('source')) is str
+            and type(value.get('actions')) is dict and value['actions'],
+            'Invalid MCP contract structure')
+    return value
 
 
 def _copy(source, target, frontend=False):
@@ -39,7 +94,7 @@ def _copy(source, target, frontend=False):
     shutil.copytree(source, target, ignore=ignore)
 
 
-def build(release, repo, head, job_id, mysql_image, run_tests=False):
+def build(release, repo, head, job_id, mysql_image, run_tests=False, mcp_python_image=None):
     repo = Path(repo)
     require(re.fullmatch(r'[a-f0-9]{40}', head or ''), 'Commit SHA required')
     require(re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', job_id or ''), 'Invalid build job')
@@ -51,7 +106,15 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False):
             and (repo / 'package-lock.json').is_file(), 'Expected Maven/npm layout required')
     for path in repo.rglob('*'):
         require(not path.is_symlink() and (path.is_file() or path.is_dir()),
-                'Only regular source files/directories permitted')
+                 'Only regular source files/directories permitted')
+    mcp_enabled = getattr(release, 'broker', False) and getattr(release, 'project_id', None) is None
+    if mcp_enabled:
+        require(type(mcp_python_image) is str and PIN.fullmatch(mcp_python_image),
+                'Administrator-reviewed MCP Python 3.11+ slim digest required')
+    payload = _mcp_payload(repo) if mcp_enabled else None
+    # Validate exactly the bytes that will enter the image, not a second read
+    # from the source tree that could differ from the retained payload.
+    snapshot = _contract_data(payload['backend_contract_snapshot.json']) if mcp_enabled else None
     namespace = hashlib.sha256(str(release.profile_id).encode()).hexdigest()[:24]
     token = secrets.token_hex(16)
     owner = namespace + ':' + token
@@ -96,6 +159,17 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False):
     try:
         backend = work / 'backend'
         _copy(repo / 'backend', backend)
+        if mcp_enabled:
+            actions = {}
+            for name, contract in snapshot['actions'].items():
+                require(type(name) is str and re.fullmatch(r'[a-z][a-z0-9_]{0,99}', name)
+                        and type(contract) is dict
+                        and contract.get('method') in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
+                        and type(contract.get('path')) is str
+                        and re.fullmatch(r'/[A-Za-z0-9_/{}/.\-]*', contract['path']),
+                        'Invalid MCP transport action')
+                actions[name] = {key: contract[key] for key in ('method', 'path')}
+            (backend / 'team-mcp-transport.json').write_text(json.dumps({'actions': actions}), encoding='utf-8')
         # Fixed public dependency mirror, not caller-supplied Maven settings/credentials.
         (backend / 'team-maven-settings.xml').write_text(
             '<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"><mirrors><mirror>'
@@ -153,10 +227,18 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False):
                           '--mount', 'type=volume,src=' + cache + ',dst=/home/builder/.m2',
                           '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m',
                           *[arg for key in (test_env or {}) for arg in ('-e', key)],
-                          '--entrypoint', '/bin/sh', runner, '-ec',
-                          'mvn -B -s /opt/team-maven-settings.xml -Dmaven.repo.local=/home/builder/.m2/repository '
-                          + ('' if run_tests else '-DskipTests ') + 'package; '
-                          'set -- target/*.jar; test "$#" -eq 1; test -f "$1"; cp "$1" /out/app.jar'],
+                           '--entrypoint', '/bin/sh', runner, '-ec',
+                           'mvn -B -s /opt/team-maven-settings.xml -Dmaven.repo.local=/home/builder/.m2/repository '
+                           + ('' if run_tests else '-DskipTests ')
+                           + ('-Dmcp.transport=/work/team-mcp-transport.json '
+                              '-Dmcp.contract.output=/out/mcp-backend-contract.json '
+                              if mcp_enabled and run_tests else '') + 'package; '
+                           + ('mvn -B -s /opt/team-maven-settings.xml -Dmaven.repo.local=/home/builder/.m2/repository '
+                              '-Dmcp.transport=/work/team-mcp-transport.json '
+                              '-Dmcp.contract.output=/out/mcp-backend-contract.json '
+                              '-Dtest=McpContractExportTest test; test -s /out/mcp-backend-contract.json; '
+                              if mcp_enabled else '') +
+                           'set -- target/*.jar; test "$#" -eq 1; test -f "$1"; cp "$1" /out/app.jar'],
                          test_env)
         # Attach while executing: log-driver=none intentionally persists no Docker
         # logs, so detached start/wait would discard the actual Maven diagnostics.
@@ -183,6 +265,14 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False):
         info = identity(builder)
         require(info['State']['ExitCode'] == 0 and not info['State'].get('OOMKilled'),
                 'Maven container failed')
+        if mcp_enabled:
+            contract_path = Path(release.stage) / 'mcp-backend-contract.json'
+            require(not contract_path.exists() and not contract_path.is_symlink(), 'MCP contract artifact already exists')
+            run(['cp', builder + ':/out/mcp-backend-contract.json', str(contract_path)])
+            # JSON type fidelity matters: Python otherwise considers True == 1.
+            require(_encoded(_contract(contract_path)) == _encoded(snapshot),
+                    'Compiled MCP contract differs from reviewed snapshot')
+            contract_path.chmod(0o600)
         api = work / 'api'
         api.mkdir(mode=0o700)
         run(['cp', builder + ':/out/app.jar', str(api / 'app.jar')])
@@ -194,19 +284,46 @@ def build(release, repo, head, job_id, mysql_image, run_tests=False):
                        'USER 10001:10001\nENTRYPOINT ["java","-jar","/app/app.jar"]\n', 'api')
         frontend = work / 'web'
         _copy(repo, frontend, frontend=True)
-        # The frontend shares this public region dictionary with the backend.
-        # Copy only this reviewed data file, never backend code/config/secrets.
-        regions = repo / 'backend/src/main/resources/oa-regions.json'
-        if regions.is_file():
-            target = frontend / 'backend/src/main/resources/oa-regions.json'
-            target.parent.mkdir(parents=True)
-            shutil.copyfile(regions, target)
+        # Only these reviewed public dictionaries are imported by the frontend.
+        # Never copy arbitrary backend data, source, configuration or secrets.
+        for name in ('oa-regions.json', 'operation-log-labels.json'):
+            shared = repo / 'backend/src/main/resources' / name
+            if shared.is_file():
+                target = frontend / 'backend/src/main/resources' / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(shared, target)
         (frontend / '.dockerignore').write_text('.github\ndocs\n.git\n**/node_modules\n**/target\ndist\n')
         web_id = image(frontend, 'FROM ' + bases['node'] + ' AS build\nWORKDIR /src\n'
                        'COPY package*.json ./\nRUN npm ci\nCOPY . .\nRUN npm run build\n'
                        'FROM ' + bases['nginx'] + '\nLABEL org.opencontainers.image.revision="' + head + '"\n'
                        'COPY --from=build /src/dist/ /usr/share/nginx/html/\n', 'web')
         images = {'api': api_id, 'web': web_id}
+        if mcp_enabled:
+            context = work / 'mcp'
+            context.mkdir(mode=0o700)
+            for target, data in payload.items():
+                (context / target).write_bytes(data)
+            manifest = {
+                'formatVersion': 1, 'head': head,
+                'files': [{'source': source, 'target': target,
+                           'sourceSha256': hashlib.sha256(payload[target]).hexdigest(),
+                           'targetSha256': hashlib.sha256((context / target).read_bytes()).hexdigest()}
+                          for source, target in sorted(MCP_FILES.items())],
+                'backendContractSha256': hashlib.sha256(_encoded(snapshot)).hexdigest(),
+                'gate': {'syntax': True, 'compiledContract': True,
+                         'fullReleaseGate': False, 'authenticatedAcceptance': False},
+                'provenance': 'plan-bound-source-archive',
+            }
+            raw = _encoded(manifest)
+            (context / 'manifest.json').write_bytes(raw)
+            bundle_sha = hashlib.sha256(raw).hexdigest()
+            images['mcp'] = image(context,
+                'FROM ' + mcp_python_image + '\n'
+                'LABEL org.opencontainers.image.revision="' + head + '"\n'
+                'LABEL io.xian.mcp.bundle-sha256="' + bundle_sha + '"\n'
+                'WORKDIR /app\n'
+                'COPY --chown=10001:10001 ' + ' '.join(sorted(payload)) + ' manifest.json /app/\n'
+                'USER 10001:10001\nCMD ["python3","/app/remote_https.py"]\n', 'mcp')
         release.inspect_images(images)
         return images
     finally:

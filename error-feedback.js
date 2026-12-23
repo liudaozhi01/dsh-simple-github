@@ -1,4 +1,12 @@
 // Presentation only: never infer that a failed request rolled back a Git operation.
+export const WORKFLOW_SCOPE_MESSAGE='GitHub 已拒绝本次推送：当前授权缺少 workflow 权限，无法创建或更新工作流文件。这不是合并冲突。请确认是否补充该权限，完成正确授权后再重试；不会自动申请权限或重试。请保留本地提交，不要强推。';
+export function isWorkflowScopeDenied(value) {
+ return /\brefusing\s+to\s+allow\s+an?\s+(?:OAuth\s+App|Personal\s+Access\s+Token)\s+to\s+create\s+or\s+update\s+workflow\b[\s\S]*?\bwithout\s+[`'"]?workflow[`'"]?\s+scope\b/i.test(String(value||''));
+}
+export function pushFailureMessage(error) {
+ const message=String(error?.message||error||'未知错误');
+ return isWorkflowScopeDenied(message)?message:'推送未确认完成，本地提交可能已保存：'+message;
+}
 export function errorFeedback(value) {
  const raw=String(value||'未知错误');
  const detail=raw
@@ -6,6 +14,7 @@ export function errorFeedback(value) {
   .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g,'[已隐藏令牌]')
   .replace(/\b(Bearer\s+)\S+/gi,'$1[已隐藏]')
   .replace(/\b((?:password|passwd|token|secret)\s*[:=]\s*)[^\s,;]+/gi,'$1[已隐藏]');
+ if(isWorkflowScopeDenied(raw))return {code:'WORKFLOW_SCOPE_REQUIRED',message:WORKFLOW_SCOPE_MESSAGE,detail};
  const githubTarget=/\b(?:[\w-]+\.)*github(?:usercontent)?\.com\b/i.test(raw);
  const githubConnectionMessage='无法连接 GitHub。检查运行 DSH 的电脑的网络，以及 Git 是否走代理。若已发起提交、推送或安装，先核对结果再重试。';
  const rules=[

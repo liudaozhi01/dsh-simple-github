@@ -20,6 +20,7 @@ test('packaged GitHub configuration HTTP integration (isolated fake gh)', async 
   const active = { repository:'example-team/product', branch:'feature/shared-work', cloneMode:'single', cloneBranch:'feature/clone-start', updateRepository:'example-team/plugin-releases' };
   const saved = { repository:'next-team/next-product', branch:'release/team-next', cloneMode:'all', cloneBranch:'release/team-next', updateRepository:'next-team/plugin-releases' };
   const disposers = [];
+  const registeredTools = new Map();
   const runtimeCalls = [];
   let handler;
   const port = 51235;
@@ -43,7 +44,8 @@ test('packaged GitHub configuration HTTP integration (isolated fake gh)', async 
   function start(apply) {
     apply({
       effect(callback) { const dispose = callback(); if (typeof dispose === 'function') disposers.push(dispose); },
-      webServer:{port, register(registration) { handler = registration.handler; return () => {}; }},
+      tools:{register(tool) { registeredTools.set(tool.name, tool); return () => registeredTools.delete(tool.name); }},
+      webServer:{port, register(registration) { assert.notEqual(registration.auth, 'anonymous'); handler = registration.handler; return () => {}; }},
     }, {dockerRuntime:runtime});
   }
   function close() { for (const dispose of disposers.splice(0).reverse()) dispose(); }
@@ -90,6 +92,7 @@ if (JSON.stringify(args) === JSON.stringify(['api','user','--hostname','github.c
       assert.equal(response.value.user.name, 'liudaozhi01');
       assert.equal(response.value.githubAdministrator, false);
       assert.equal(response.value.oaDeploymentAvailable, false);
+      assert.deepEqual(await registeredTools.get('simple_github_identity').execute({}), {ok:true, ghAvailable:true, user:{name:'liudaozhi01'}});
       token = response.value.csrfToken;
       assert.match(token, /^[0-9a-f]{64}$/);
       const update = await request('update-check', {token});
@@ -116,6 +119,7 @@ if (JSON.stringify(args) === JSON.stringify(['api','user','--hostname','github.c
       }
       await setIdentity(null);
       assert.equal((await request('github-config-read', {token})).status, 403);
+      assert.deepEqual(await registeredTools.get('simple_github_identity').execute({}), {ok:true, ghAvailable:true, user:null});
       await setIdentity({login:'liudaozhi01', name:'not-the-administrator-display-name'});
       assert.equal((await request('status', {method:'GET'})).value.githubAdministrator, true);
     });
@@ -147,6 +151,7 @@ if (JSON.stringify(args) === JSON.stringify(['api','user','--hostname','github.c
       assert.equal((await request('update-check', {token})).status, 200);
       assert.ok((await commandCalls()).slice(before).some(args => args[3] === `repos/${active.updateRepository}/releases/latest`));
       close();
+      assert.equal(registeredTools.size, 0);
       start(apply);
       const reloaded = await request('status', {method:'GET'});
       assert.deepEqual(reloaded.value.project, saved);

@@ -33,6 +33,11 @@ const releaseRefusals = new Map([
   ['Database schema difference requires manual review; no SQL executed', '数据库结构差异需要人工审查，未执行 SQL、未修改数据库；请联系管理员核对后再发布。'],
   ['Test image-only restore requires database compatibility review', 'test 历史恢复仅切换程序镜像，需要人工审查数据库兼容性；本次恢复尚未启动。'],
   ['Existing services must be healthy', '发布前检查失败：当前环境服务不健康，请先排查并恢复服务；本次发布尚未启动。'],
+  ['MCP deployment setup required', 'MCP 容器发布尚未配置，请管理员先升级受控发布入口并核对 Compose 配套服务；本次发布尚未启动。'],
+  ['MCP service configuration mismatch', 'MCP 服务配置与受控发布目标不一致，请管理员核对；本次发布尚未启动。'],
+  ['MCP contract verification failed', 'MCP 契约与本次编译后端不一致，已阻止联合发布，请修复后重新检查。'],
+  ['MCP restart confirmation required', '必须明确确认 MCP 重启和现有连接令牌失效风险；本次发布尚未启动。'],
+  ['MCP restore snapshot required', '该历史版本没有完整的 MCP 配套快照，不能进行 dev 联合恢复。'],
   ['Expected one existing container per service', '发布前检查失败：当前环境存在缺失或未运行的服务容器；本次发布尚未启动。'],
   ['Another release operation is active', '服务器已有发布操作正在执行，请先查询状态，不要重复发布。'],
   ['Active worker blocks new deployment', '服务器仍有发布进程或待核验的启动任务，请先查询状态；本次新发布尚未启动。'],
@@ -60,6 +65,8 @@ const releaseStageLabels = Object.freeze({
   'db-restore-failed': '数据库恢复失败（维护中，禁止重试）',
   queued: '排队中', preflight: '发布前检查', building: '服务器编译',
   applying: '更新服务', health: '健康检查', 'awaiting-acceptance': '等待验收',
+  'mcp-preflight': '检查 MCP 配套发布', 'mcp-preparing': '核对 MCP 配套产物',
+  'mcp-applying': '更新 MCP 服务', 'mcp-health': '核验 MCP 运行版本',
 });
 function unresolvedActivityMessage(job) {
   // Called only for positively verified live activity; historical errors remain
@@ -226,6 +233,7 @@ export function createTemporaryReleaseTransport({ port, bridge: injectedBridge, 
  */
 export function createTemporaryReleaseClient({ port, getUser, profile: inputProfile, source, transport, team = false, projectId } = {}) {
   const profile = validateReleaseProfile(inputProfile);
+  const devMcpRequired = team && projectId === undefined && profile.repository.toLowerCase() === 'ssal-team/xian-oa' && profile.branch === 'dev';
   if (typeof getUser !== 'function') throw new TypeError('Trusted getUser required');
   if (source !== undefined && (typeof source.resolve !== 'function' || typeof source.prepare !== 'function')) throw new TypeError('Trusted source.resolve/prepare required');
   if (projectId !== undefined && (!team || typeof projectId !== 'string' || !/^[a-z][a-z0-9-]{0,39}$(?![\s\S])/.test(projectId))) throw new TypeError('Invalid controlled deployment project ID');
@@ -283,6 +291,7 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
     const remote = response.remote;
     if (response.environment !== environment || !remote || remote.repository !== profile.repository || remote.branch !== profile.branch || !SHA.test(remote.head || '') || (expectedHead && remote.head !== expectedHead) || !Number.isFinite(response.expiresAt)) throw fail('服务器发布计划与检查源码不匹配', 503);
     if (['databaseMode', 'databasePreview', 'databaseForcePlan', 'databaseForcePreview'].some(key => Object.hasOwn(response, key))) throw fail('服务器发布计划包含未知数据库字段，请重新获取安全计划', 503);
+    if (environment === 'dev' && devMcpRequired && (response.capabilities?.devMcpRelease !== 2 || response.deploymentMode !== 'compose')) throw fail('服务器尚不支持 MCP Compose 配套发布，请管理员升级受控发布入口；本次未上传源码或提交发布。', 503);
     plans.set(response.planId, { environment, head: remote.head, expiresAt: response.expiresAt, restore: response.operation === 'restore' });
     if (plans.size > 100) plans.delete(plans.keys().next().value);
     return response;
@@ -318,13 +327,16 @@ export function createTemporaryReleaseClient({ port, getUser, profile: inputProf
       const beforeStart = () => { submissionAttempted = true; };
       try {
         reportReleaseProgress(onProgress, 'authorizing');
-        const body = object(input, ['planId', 'confirmation', 'databaseRiskAccepted']); id(body.planId); ensure();
+        const body = object(input, ['planId', 'confirmation', 'databaseRiskAccepted', 'mcpRestartAccepted']); id(body.planId); ensure();
         if (body.confirmation !== true || body.databaseRiskAccepted !== true) throw fail('必须明确确认发布及数据库风险');
         // The remembered server plan determines authorization; browser cannot select it.
         const current = await getUser(); ensure();
         if (typeof current?.name !== 'string' || !current.name.trim() || (!team && !['dev', 'test'].some(environment => profile.allowedNames[environment].includes(current.name)))) throw fail('插件当前登录姓名不在发布授权名单', 403);
         const plan = plans.get(body.planId);
         if (!plan) throw fail('计划未在当前连接检查，请重新检查');
+        if (devMcpRequired && plan.environment === 'dev') {
+          if (body.mcpRestartAccepted !== true) throw fail('必须明确确认 MCP 重启和现有连接令牌失效风险');
+        } else if (body.mcpRestartAccepted !== undefined) throw fail('当前发布计划不接受 MCP 重启参数');
         // Reuse the just-read identity here; recheck after long source preparation.
         if (!team && !profile.allowedNames[plan.environment].includes(current.name)) throw fail('插件当前登录姓名不在发布授权名单', 403);
         if (plan.expiresAt <= Date.now() / 1000) throw fail('计划已过期，请重新检查');

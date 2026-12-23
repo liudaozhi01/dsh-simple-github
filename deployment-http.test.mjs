@@ -24,7 +24,7 @@ test('deployment administration is removed while OA releases and GitHub administ
   const fake=join(root,'fake-gh.mjs');await writeFile(fake,"process.stdout.write(JSON.stringify({login:'liudaozhi01',name:'刘道志'}));");
   const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";await writeFile(join(bin,'gh'),'#!/bin/sh\nexec '+quote(process.execPath)+' '+quote(fake)+' "$@"\n');await chmod(join(bin,'gh'),0o755);process.env.PATH=bin+':'+oldPath;
   const {apply}=await import(pathToFileURL(join(pkg,'index.js')).href);
-  const start=()=>apply({effect(fn){const dispose=fn();if(typeof dispose==='function')disposers.push(dispose);},webServer:{port,register(route){handler=route.handler;return ()=>{};}}},{dockerRuntime:runtime});
+   const start=()=>apply({effect(fn){const dispose=fn();if(typeof dispose==='function')disposers.push(dispose);},tools:{register(){return ()=>{};}},webServer:{port,register(route){handler=route.handler;return ()=>{};}}},{dockerRuntime:runtime});
   start();let status=await request('status',{method:'GET'}),token=status.value.csrfToken;assert.equal(status.value.oaDeploymentAvailable,true);assert.equal(status.value.githubAdministrator,true);assert.equal(status.value.deployment,undefined);
   for(const name of ['deployment-config-read','deployment-config-save','deployment-hosts','deployment-init-notify'])for(const method of ['GET','POST'])assert.equal((await request(name,{method,token})).status,404,name);
   assert.equal((await request('github-config-read',{token})).status,200);

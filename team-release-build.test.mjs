@@ -68,19 +68,32 @@ class Tests(unittest.TestCase):
   self.assertIn('mvn -B -s /opt/team-maven-settings.xml -Dmaven.repo.local=/home/builder/.m2/repository package',runner[-1]);self.assertNotIn('skipTests',runner[-1])
   work=next(self.r.stage.iterdir());front=(work/'web/Dockerfile').read_text();back=(work/'backend/Dockerfile').read_text()
   self.assertLess(front.index('RUN npm ci'),front.index('COPY . .'));self.assertLess(back.index('dependency:go-offline'),back.index('COPY --chown=10001:10001 . .'))
-  self.assertFalse((work/'web/backend').exists());self.assertFalse((work/'web/docs').exists())
+  self.assertFalse((work/'web/backend/pom.xml').exists());self.assertFalse((work/'web/docs').exists())
   self.assertEqual([a[-1] for a,e,t in self.r.calls if a[0]=='rm'],[format(2,'064x'),format(1,'064x')])
   self.assertFalse(any('prune' in a for a,e,t in self.r.calls))
- def test_frontend_keeps_only_shared_public_region_dictionary(self):
+ def test_frontend_copies_only_reviewed_shared_json_and_filters_backend_source(self):
   resources=self.repo/'backend/src/main/resources';resources.mkdir(parents=True)
   (resources/'oa-regions.json').write_text('[{"label":"region"}]')
-  (resources/'application.yml').write_text('secret: never-copy')
+  (resources/'operation-log-labels.json').write_text('{"modules":{"oa":"OA流程"},"actions":{"submit":"提交申请"}}')
+  (resources/'new-shared.json').write_text('{"label":"new shared data"}')
+  (resources/'application.yml').write_text('example: non-sensitive-template')
+  java=self.repo/'backend/src/main/java/Example.java';java.parent.mkdir(parents=True);java.write_text('class Example {}')
+  filtered=['.env','.env.production','.npmrc','settings.xml','server.pem','server.key','target/app.jar','node_modules/example/index.js','dist/out.js','.git/config']
+  for name in filtered:
+   path=self.repo/'backend'/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('must-not-copy')
   self.build()
   work=next(self.r.stage.iterdir());front=work/'web'
   self.assertEqual((front/'backend/src/main/resources/oa-regions.json').read_text(),'[{"label":"region"}]')
+  self.assertEqual((front/'backend/src/main/resources/operation-log-labels.json').read_text(),(resources/'operation-log-labels.json').read_text())
+  self.assertFalse((front/'backend/src/main/resources/new-shared.json').exists())
+  self.assertFalse((front/'backend/src/main/java/Example.java').exists())
   self.assertFalse((front/'backend/pom.xml').exists())
   self.assertFalse((front/'backend/src/main/resources/application.yml').exists())
+  for name in filtered:self.assertFalse((front/'backend'/name).exists(),name)
   self.assertNotIn('backend', (front/'.dockerignore').read_text().splitlines())
+  dockerfile=(front/'Dockerfile').read_text()
+  self.assertIn('COPY --from=build /src/dist/ /usr/share/nginx/html/',dockerfile)
+  self.assertNotIn('backend',dockerfile.rsplit('FROM ',1)[1])
  def test_default_packages_without_mysql_and_cleans_only_builder(self):
   self.assertEqual(set(self.build()),{'api','web'})
   creates=[(a,e) for a,e,t in self.r.calls if a[0]=='create'];self.assertEqual(len(creates),1)

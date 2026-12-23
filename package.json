@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-simple-github",
-  "version": "0.15.36",
+  "version": "0.15.41",
   "description": "简洁 GitHub 团队协作：网页登录、提交推送、PR 合并",
   "type": "module",
   "exports": {
@@ -14,6 +14,8 @@
     "team-release-broker.py",
     "team-release-entry.py",
     "team-release-build.py",
+    "mcp-compose.py",
+    "compose-mcp-README.md",
     "test-database.py",
     "test-schema-plan.py",
     "schema-review-message.js",
@@ -50,6 +52,7 @@
     "auto-install.js",
     "remote-update.js",
     "index.js",
+    "identity-tool.js",
     "core.js",
     "platform.js",
     "windows-tools.js",

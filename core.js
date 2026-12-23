@@ -1,5 +1,6 @@
 import { normalizeEnv, findTool, isWithin, platformInfo, spawnPortable, terminateTree } from './platform.js';
 import { createLocalDeploy } from './local-deploy.js';
+import { isWorkflowScopeDenied, WORKFLOW_SCOPE_MESSAGE } from './error-feedback.js';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -788,7 +789,10 @@ export function createService({ ghPath, env = process.env, command = runCommand,
         // Revalidate the clean post-merge snapshot before the normal, explicit push.
         await expectedState(directory, committed); await noOperation(directory);
         try { await networkGit(directory, ['push','--set-upstream','origin',`${localRef}:${localRef}`]); }
-        catch (error) { throw new ApiError(`推送失败：本地提交已保留。请刷新并同步 ${branch}、解决冲突后重试；不要强推。详情：` + redact(error.message)); }
+        catch (error) {
+          if (isWorkflowScopeDenied(error.message)) throw new ApiError('本地提交已保留。'+WORKFLOW_SCOPE_MESSAGE+'详情：'+redact(error.message),403);
+          throw new ApiError(`推送失败：本地提交已保留。请刷新并同步 ${branch}、解决冲突后重试；不要强推。详情：` + redact(error.message));
+        }
         return { ok:true };
       });
       case 'switch-dev': return locked(body.directory, async directory => {

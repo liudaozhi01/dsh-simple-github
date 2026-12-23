@@ -68,6 +68,46 @@ test('lost start response consumes plan, cleans source, never retries; close blo
   await assert.rejects(f.client.start({ planId: 'p', confirmation: true, databaseRiskAccepted: true })); assert.equal(starts, 1); assert.equal(cleaned, 1);
   f.client.close(); await assert.rejects(f.client.status(), { status: 503 });
 });
+test('only failures before the start transport have explicit not-submitted proof', async () => {
+  const safe = error => error.code === 'RELEASE_NOT_SUBMITTED' && error.submissionAttempted === false;
+  const f = fixture();
+  await assert.rejects(f.client.start({ planId: 'missing', confirmation: true, databaseRiskAccepted: true }), safe);
+  await assert.rejects(f.client.start({ planId: 'x', confirmation: false, databaseRiskAccepted: true }), safe);
+  assert.equal(f.calls.length, 0);
+  for (const [code, expected] of [['GITHUB_SOURCE_DOWNLOAD_TIMEOUT', /下载超时/], ['GITHUB_SOURCE_DOWNLOAD_NETWORK', /下载失败/], ['GITHUB_SOURCE_DOWNLOAD_SIZE', /256 MiB/], ['unknown', /本机发布准备失败/]]) {
+    const broken = fixture('刘道志', { source: {
+      resolve: async input => ({ ...input, head: HEAD }),
+      prepare: async () => { throw Object.assign(Error('token=secret /private/path'), { code }); },
+    } });
+    await broken.client.check();
+    await assert.rejects(broken.client.start({ planId: 'check-plan', confirmation: true, databaseRiskAccepted: true }), error => safe(error) && expected.test(error.message) && !/secret|private/.test(error.message));
+    assert.deepEqual(broken.calls.map(call => call.action), ['check']);
+  }
+});
+test('transport and post-acceptance cleanup errors cannot claim not-submitted, regardless of progress or text', async () => {
+  const p = profile();
+  for (const cleanupFails of [false, true]) {
+    let starts = 0;
+    const f = fixture('刘道志', {
+      source: { resolve: async input => ({ ...input, head: HEAD }), prepare: async () => ({ path: '/tmp/x', sha256: 'c'.repeat(64), size: 1,
+        async cleanup() { if (cleanupFails) throw Object.assign(Error('secret cleanup'), { code: 'RELEASE_NOT_SUBMITTED', submissionAttempted: false }); } }) },
+      transport: async ({ action, onProgress }) => {
+        if (action === 'check') return { planId: 'p', environment: 'dev', remote: { repository: p.repository, branch: p.branch, head: HEAD }, expiresAt: 9999999999 };
+        starts++; onProgress?.({ stage: 'source-preparing' });
+        if (cleanupFails) return { status: 'pending', jobId: 'job-1' };
+        throw Object.assign(Error('Existing services must be healthy'), { code: 'RELEASE_NOT_SUBMITTED', submissionAttempted: false });
+      },
+    });
+    await f.client.check();
+    const stages = [];
+    await assert.rejects(f.client.start({ planId: 'p', confirmation: true, databaseRiskAccepted: true }, { onProgress: event => stages.push(event.stage) }), error => {
+      assert.equal(error.code, undefined); assert.equal(error.submissionAttempted, undefined); assert.doesNotMatch(error.message, /secret/); return true;
+    });
+    assert.equal(stages.at(-1), 'cleanup'); assert.equal(starts, 1);
+    await assert.rejects(f.client.start({ planId: 'p', confirmation: true, databaseRiskAccepted: true }));
+    assert.equal(starts, 1);
+  }
+});
 test('check response cannot substitute another SHA', async () => {
   const f = fixture('刘道志', { transport: async () => ({ planId: 'p', environment: 'dev', remote: { repository: profile().repository, branch: 'dev', head: 'b'.repeat(40) }, expiresAt: 123 }) });
   await assert.rejects(f.client.check(), /不匹配/);
@@ -164,7 +204,7 @@ test('default production team transport uses DSH hosts, exec and NDJSON upload w
 test('missing DSH SSH bridge fails once without native or alternate endpoint fallback', async t => {
   const bridge = await loopbackBridge(t, () => ({ status: 404, body: { error: 'missing' } }));
   const transport = createTemporaryReleaseTransport({ port: bridge.port, team: true }); t.after(() => transport.close());
-  await assert.rejects(transport.request({ profile: profile(), action: 'status', body: {} }), /SSH 桥接失败 \(404\)/);
+  await assert.rejects(transport.request({ profile: profile(), action: 'status', body: {} }), /SSH 插件接口不存在（HTTP 404）/);
   assert.deepEqual(bridge.calls.map(c => c.path), ['/api/dsh-ssh/hosts']);
 });
 

@@ -109,6 +109,20 @@ test('failed, nongzip, empty and oversized downloads remove owned files and hide
   }
 });
 
+test('download timeout, network and size codes select only fixed localized messages', async t => {
+  for (const [code, expected] of [['GITHUB_SOURCE_DOWNLOAD_TIMEOUT', /下载超时/], ['GITHUB_SOURCE_DOWNLOAD_NETWORK', /下载失败/], ['GITHUB_SOURCE_DOWNLOAD_SIZE', /超过 256 MiB/], ['unknown', /下载失败/]]) {
+    const { source, baseDirectory } = await fixture(t, { download: async () => { throw Object.assign(Error('Authorization: secret /private/path'), { code }); } });
+    await assert.rejects(source.prepare(snapshot), error => {
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /Authorization|secret|private/);
+      assert.equal(error.code, code === 'unknown' ? 'GITHUB_SOURCE_DOWNLOAD_NETWORK' : code);
+      return true;
+    });
+    assert.deepEqual(await readdir(baseDirectory), []);
+  }
+  const { source } = await fixture(t, { download: async ({ handle, maxBytes }) => handle.truncate(maxBytes + 1) });
+  await assert.rejects(source.prepare(snapshot), { code: 'GITHUB_SOURCE_DOWNLOAD_SIZE' });
+});
 test('command failures do not expose authentication diagnostics', async t => {
   const { source } = await fixture(t, { command: async () => { throw new Error('Authorization: token ghp_secret'); } });
   await assert.rejects(source.resolve({ repository, branch }), error => {

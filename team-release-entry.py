@@ -46,7 +46,7 @@ def validate_request(data):
         'check': ({'head'}, {'head'}),
         'promote': ({'releaseId'}, {'releaseId'}),
         'restore': ({'environment', 'jobId'}, {'environment', 'jobId'}),
-        'start': ({'planId', 'confirmation', 'databaseRiskAccepted', 'bundle'}, {'planId', 'confirmation', 'databaseRiskAccepted'}),
+        'start': ({'planId', 'confirmation', 'databaseRiskAccepted', 'mcpRestartAccepted', 'bundle'}, {'planId', 'confirmation', 'databaseRiskAccepted'}),
         'overview': (set(), set()), 'status': ({'jobId'}, set()),
         'accept': ({'jobId', 'confirmation'}, {'jobId', 'confirmation'}),
         'reconcile': ({'jobId'}, {'jobId'}),

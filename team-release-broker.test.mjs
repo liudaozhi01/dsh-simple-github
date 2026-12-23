@@ -188,7 +188,7 @@ class BrokerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp);engine=root/'engine.py';engine.write_text('# trusted engine')
             helper=root/'helper.py';helper.write_text('# trusted build')
-            for name in ('xian-oa-test-database.py','xian-oa-test-schema-plan.py'):
+            for name in ('xian-oa-test-database.py','xian-oa-test-schema-plan.py','xian-oa-mcp-compose.py'):
                 (root/name).write_text('# trusted database helper')
             self.config['mysqlImage']='mysql@sha256:'+'1'*64
             real_path=pathlib.Path
@@ -196,17 +196,19 @@ class BrokerTests(unittest.TestCase):
             def execute(stage,profile,action,body,user,uid,mysql):
                 self.assertEqual((stage/'build.py').read_text(),'# trusted build')
                 self.assertEqual((stage/'build.py').stat().st_mode & 0o777,0o600)
+                self.assertEqual((stage/'mcp-compose.py').read_text(),'# trusted database helper')
+                self.assertEqual((stage/'mcp-compose.py').stat().st_mode & 0o777,0o600)
                 self.assertEqual(mysql,self.config['mysqlImage'])
                 self.assertEqual(user,'alice'); return {'planId':'a'*32}
             with patch.object(b,'Path',side_effect=path),patch.object(b,'ENGINE',engine),patch.object(b,'BUILD',helper),patch.object(b,'private'),patch.object(b.pwd,'getpwuid',return_value=SimpleNamespace(pw_name='alice')),patch.object(b,'execute',side_effect=execute):
                 self.assertEqual(self.broker.dispatch({'action':'check','body':{'head':'c'*40}},1001),{'planId':'a'*32})
-            self.assertEqual(sorted(p.name for p in root.iterdir()),['engine.py','helper.py','xian-oa-test-database.py','xian-oa-test-schema-plan.py'])
+            self.assertEqual(sorted(p.name for p in root.iterdir()),['engine.py','helper.py','xian-oa-mcp-compose.py','xian-oa-test-database.py','xian-oa-test-schema-plan.py'])
 
     def test_dev_restore_start_retains_worker_stage_without_bundle(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp);engine=root/'engine.py';engine.write_text('# engine');helper=root/'helper.py';helper.write_text('# build')
-            for name in ('xian-oa-test-database.py','xian-oa-test-schema-plan.py'):
+            for name in ('xian-oa-test-database.py','xian-oa-test-schema-plan.py','xian-oa-mcp-compose.py'):
                 (root/name).write_text('# trusted database helper')
             self.config['mysqlImage']='mysql@sha256:'+'1'*64
             real_path=pathlib.Path;plan={'actor':'alice','environment':'dev','operation':'restore'}

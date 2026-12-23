@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 import base64
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
@@ -213,7 +214,7 @@ class Release:
         broker=os.environ.get('DSH_RELEASE_BROKER') == '1'
         self.project_id=os.environ.get('DSH_RELEASE_PROJECT_ID')
         require(self.project_id is None or (broker and re.fullmatch(r'[a-z][a-z0-9-]{0,39}', self.project_id)), 'Invalid broker project identity')
-        allowed={'script.py', 'archive.tar.gz', 'build.py', 'database.py', 'schema-plan.py'} if broker else {'script.py', 'archive.tar.gz'}
+        allowed={'script.py', 'archive.tar.gz', 'build.py', 'database.py', 'schema-plan.py', 'mcp-compose.py'} if broker else {'script.py', 'archive.tar.gz'}
         require(set(p.name for p in self.stage.iterdir()) <= allowed, 'Unexpected temporary stage contents')
         self.profile=validate_profile(profile)
         self.profile_id=digest(profile)
@@ -254,12 +255,146 @@ class Release:
             mysql_image=os.environ.get('DSH_RELEASE_MYSQL_IMAGE', '')
             require(PIN.fullmatch(mysql_image), 'Reviewed isolated MySQL image required')
             self.env['DSH_RELEASE_MYSQL_IMAGE']=mysql_image
+            mcp_image=os.environ.get('DSH_RELEASE_MCP_IMAGE')
+            if mcp_image is not None:
+                require(PIN.fullmatch(mcp_image), 'Digest-pinned MCP Python image required')
+                self.env['DSH_RELEASE_MCP_IMAGE']=mcp_image
             if self.project_id is not None:
                 self.env['DSH_RELEASE_PROJECT_ID']=self.project_id
     def authorize(self, environment):
         require(environment in self.roots, 'Unknown environment')
     def database_enabled(self):
         return getattr(self, 'broker', False) and getattr(self, 'project_id', None) is None
+    def mcp_enabled(self, environment):
+        return environment == 'dev' and getattr(self, 'broker', False) and getattr(self, 'project_id', None) is None
+    def app_services(self, environment):
+        return ('api', 'web', 'mcp') if self.mcp_enabled(environment) else ('api', 'web')
+    def mcp_compose(self):
+        import importlib.util
+        require(self.mcp_enabled('dev'), 'Dev MCP requires reviewed OA broker')
+        if not hasattr(self, '_mcp_compose'):
+            validate_stage(self.entry)
+            helper=self.stage / 'mcp-compose.py'
+            metadata=helper.lstat()
+            require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0 and metadata.st_nlink == 1 and stat.S_IMODE(metadata.st_mode) == 0o600, 'Root-owned private MCP Compose helper required')
+            spec=importlib.util.spec_from_file_location('mcp_compose', helper)
+            module=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self._mcp_compose=module
+        return self._mcp_compose
+    @staticmethod
+    def mcp_snapshot(value, bound=True):
+        require(type(value) is dict, 'Dev MCP snapshot required')
+        require(type(value.get('head')) is str and SHA.fullmatch(value['head']), 'Dev MCP source binding required')
+        require(value.get('deploymentMode') == 'compose', 'Compose MCP snapshot required')
+        require(value.get('status') in ('prepared', 'applying', 'verified', 'uncertain', 'failed'), 'Invalid Dev MCP status')
+        require(value.get('authAcceptance') == 'pending-reconnect', 'Dev MCP authentication must be reaccepted after reconnect')
+        require(type(value.get('reconnectRequired')) is bool, 'Invalid Dev MCP reconnect state')
+        result={key: value[key] for key in ('head', 'deploymentMode', 'status', 'reconnectRequired', 'authAcceptance')}
+        if 'restartUncertain' in value:
+            require(type(value['restartUncertain']) is bool, 'Invalid MCP restart uncertainty')
+            result['restartUncertain']=value['restartUncertain']
+        for name, pattern in (('bundleSha256', re.compile(r'[a-f0-9]{64}\Z')), ('imageId', IMAGE)):
+            if bound or name in value:
+                require(type(value.get(name)) is str and pattern.fullmatch(value[name]), 'Invalid Dev MCP artifact binding')
+                result[name]=value[name]
+        return result
+    def mcp_metadata(self, image, head):
+        value=self.mcp_compose().artifact_metadata(self, image, head)
+        require(value.get('head') == head and value.get('imageId') == image, 'MCP artifact identity mismatch')
+        return self.mcp_snapshot({**value, 'deploymentMode': 'compose', 'status': 'prepared',
+                                  'reconnectRequired': False, 'authAcceptance': 'pending-reconnect'})
+    def mcp_candidate(self, source):
+        try:
+            snapshot=self.mcp_snapshot(source.get('mcp'))
+            require(snapshot['status'] == 'verified' and snapshot['head'] == source['head']
+                    and set(source['images']) == {'api', 'web', 'mcp'} and source['images']['mcp'] == snapshot['imageId'],
+                    'Verified same-source Compose MCP release required for restore')
+            current=self.mcp_metadata(snapshot['imageId'], source['head'])
+            require(all(current[k] == snapshot[k] for k in ('head', 'imageId', 'bundleSha256')), 'MCP historical artifact changed')
+            return current
+        except Exception:
+            raise Refused('MCP restore snapshot required') from None
+    def mcp_preflight(self, build=False):
+        try:
+            if build:
+                require(PIN.fullmatch(self.env.get('DSH_RELEASE_MCP_IMAGE', '')), 'MCP Python image not configured')
+            config=self.config_snapshot('dev', override=self.active_override('dev'))
+            image=config['services']['mcp']['image']
+            if build and PIN.fullmatch(image):
+                require(image == self.env.get('DSH_RELEASE_MCP_IMAGE'), 'MCP bootstrap base differs from reviewed Python image')
+        except Exception:
+            raise Refused('MCP deployment setup required') from None
+    def verify_mcp(self, snapshot, head, observed=None, previous=None):
+        expected=self.mcp_snapshot(snapshot)
+        require(expected['head'] == head, 'Dev MCP source differs from application source')
+        actual=self.mcp_metadata(expected['imageId'], head)
+        require(all(actual[k] == expected[k] for k in ('head', 'imageId', 'bundleSha256')), 'Dev MCP artifact drift')
+        config=self.config_snapshot('dev', override=self.active_override('dev'))
+        require(config['services']['mcp']['image'] == expected['imageId'], 'MCP Compose image drift')
+        observed=observed if observed is not None else self.observe('dev')
+        require(observed.get('mcp', {}).get('healthy') is True and observed['mcp'].get('imageId') == expected['imageId'], 'Dev MCP runtime drift')
+        self.mcp_runtime_identity(observed['mcp'])
+        changed=self.mcp_restart_changed(previous, observed) if previous is not None else expected['reconnectRequired']
+        return {**expected, 'status': 'verified', 'reconnectRequired': changed if previous is not None else expected['reconnectRequired'], 'restartUncertain': False}
+    @staticmethod
+    def mcp_runtime_identity(row):
+        require(type(row) is dict and type(row.get('containerId')) is str
+                and re.fullmatch(r'[a-f0-9]{64}', row['containerId'])
+                and type(row.get('startedAt')) is str
+                and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z', row['startedAt']),
+                'MCP runtime identity evidence required')
+        try:
+            datetime.datetime.fromisoformat(row['startedAt'].replace('Z', '+00:00'))
+        except ValueError:
+            raise Refused('MCP runtime identity evidence required') from None
+        return row['containerId'], row['startedAt']
+    def mcp_restart_changed(self, previous, observed):
+        current=self.mcp_runtime_identity(observed.get('mcp'))
+        before=previous.get('mcp')
+        if type(before) is dict and before.get('present') is False:
+            return True
+        return self.mcp_runtime_identity(before) != current
+    def validate_mcp_runtime(self, row, image):
+        policy=self.mcp_compose().canonical_mcp_service(image)
+        config=row.get('Config', {})
+        host=row.get('HostConfig', {})
+        images=loads(self.run([self.config['docker'], 'image', 'inspect', image]))
+        require(type(images) is list and len(images) == 1 and images[0].get('Id') == image, 'MCP runtime image unavailable')
+        base=images[0].get('Config', {})
+        labels=base.get('Labels', {})
+        require(type(labels.get('org.opencontainers.image.revision')) is str
+                and SHA.fullmatch(labels['org.opencontainers.image.revision'])
+                and type(labels.get('io.xian.mcp.bundle-sha256')) is str
+                and re.fullmatch(r'[a-f0-9]{64}', labels['io.xian.mcp.bundle-sha256'])
+                and all(config.get('Labels', {}).get(k) == labels[k] for k in ('org.opencontainers.image.revision', 'io.xian.mcp.bundle-sha256')),
+                'MCP runtime provenance mismatch')
+        def envmap(values):
+            require(type(values) is list and all(type(v) is str and '=' in v for v in values), 'Invalid MCP runtime environment')
+            pairs=[v.split('=', 1) for v in values]
+            require(len({k for k, _ in pairs}) == len(pairs), 'Duplicate MCP runtime environment')
+            return dict(pairs)
+        expected_env={**envmap(base.get('Env') or []), **policy['environment']}
+        require(envmap(config.get('Env') or []) == expected_env and config.get('User') == policy['user']
+                and config.get('Cmd') == policy['command'] and not config.get('Entrypoint')
+                and config.get('WorkingDir', '') == base.get('WorkingDir', ''), 'MCP runtime command or environment drift')
+        require(config.get('Healthcheck') == {'Test': policy['healthcheck']['test'], 'Interval': 10000000000,
+                'Timeout': 5000000000, 'StartPeriod': 10000000000, 'Retries': 3}, 'MCP runtime health policy drift')
+        require(host.get('ReadonlyRootfs') is True and host.get('Privileged') is False
+                and host.get('CapDrop') == ['ALL'] and not host.get('CapAdd')
+                and host.get('SecurityOpt') in (['no-new-privileges'], ['no-new-privileges:true'], ['no-new-privileges=true'])
+                and host.get('Tmpfs') == {'/tmp': 'nosuid,nodev,noexec,size=16m'}
+                and host.get('PidsLimit') == 128 and host.get('NanoCpus') == 500000000
+                and host.get('Memory') == 268435456 and host.get('RestartPolicy') == {'Name': 'unless-stopped', 'MaximumRetryCount': 0},
+                'MCP runtime security policy drift')
+        require(not row.get('Mounts') and not host.get('Binds') and not host.get('Mounts')
+                and not host.get('Devices') and not host.get('DeviceRequests') and not host.get('VolumesFrom')
+                and not host.get('PidMode') and not host.get('IpcMode') in ('host',) and not host.get('ExtraHosts')
+                and not host.get('Links') and not host.get('PublishAllPorts'), 'MCP runtime mount or privilege drift')
+        network=self.projects['dev'] + '_internal'
+        require(host.get('NetworkMode') == network and set(row.get('NetworkSettings', {}).get('Networks', {})) == {network}
+                and host.get('PortBindings') == {'18767/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '18767'}]},
+                'MCP runtime network drift')
     def database_helper(self, name):
         import importlib.util
         require(self.database_enabled(), 'Database automation requires reviewed OA broker')
@@ -428,11 +563,21 @@ class Release:
         if override:
             secure(root / 'compose.override.yaml')
             command += ['-f', str(root / 'compose.override.yaml')]
-        extra={'API_IMAGE': images['api'], 'WEB_IMAGE': images['web']} if images else {}
+        extra={'API_IMAGE': images['api'], 'WEB_IMAGE': images['web'], **({'MCP_IMAGE': images['mcp']} if 'mcp' in images else {})} if images else {}
         return self.run([*command, *args], cwd=root, extra=extra, timeout=180)
     def config_snapshot(self, environment, images=None, override=False):
         value=loads(self.compose(environment, ['config', '--format', 'json'], images, override))
-        require(set(value.get('services', {})) == {'api', 'web', 'db'}, 'Unexpected compose service set')
+        if self.mcp_enabled(environment):
+            try:
+                require(set(value.get('services', {})) == {'api', 'web', 'mcp', 'db'}, 'MCP service required')
+                self.mcp_compose().validate_mcp_service(value, value['services']['mcp']['image'])
+                networks=value.get('networks')
+                expected_network={'name': self.projects[environment] + '_internal'}
+                require(networks in ({'internal': expected_network}, {'internal': {**expected_network, 'ipam': {}}}), 'MCP dedicated Compose network required')
+            except Exception:
+                raise Refused('MCP deployment setup required') from None
+        else:
+            require(set(value.get('services', {})) == {'api', 'web', 'db'}, 'Unexpected compose service set')
         require(not value['services']['api'].get('volumes'), 'API artifact mounts need separate manual review')
         root=self.roots[environment]
         mounts=value['services']['web'].get('volumes', [])
@@ -447,23 +592,32 @@ class Release:
             require(not path.is_symlink(), 'Unsafe override symlink')
             return False
         content=secure(path).read_text()
-        require(re.fullmatch(re.escape(OVERRIDE_HEADER) + r'services:\n  api:\n    image: sha256:[a-f0-9]{64}\n  web:\n    image: sha256:[a-f0-9]{64}\n', content), 'Existing override is not release-managed images only')
+        mcp=r'(?:  mcp:\n    image: sha256:[a-f0-9]{64}\n)?' if self.mcp_enabled(environment) else ''
+        require(re.fullmatch(re.escape(OVERRIDE_HEADER) + r'services:\n  api:\n    image: sha256:[a-f0-9]{64}\n  web:\n    image: sha256:[a-f0-9]{64}\n' + mcp, content), 'Existing override is not release-managed images only')
         return True
     def inspect_images(self, images):
-        require(type(images) is dict and set(images) == {'api', 'web'} and all(type(x) is str and IMAGE.fullmatch(x) for x in images.values()), 'Local image IDs required')
+        require(type(images) is dict and set(images) in ({'api', 'web'}, {'api', 'web', 'mcp'}) and all(type(x) is str and IMAGE.fullmatch(x) for x in images.values()), 'Local image IDs required')
         for image in images.values():
             require(self.run([self.config['docker'], 'image', 'inspect', '--format', '{{.Id}}', image]).strip() == image, 'Local image ID not available')
     def observe(self, environment):
         result={}
-        for service in ('api', 'web', 'db'):
+        for service in (*self.app_services(environment), 'db'):
             ids=self.compose(environment, ['ps', '-a', '-q', service], override=self.active_override(environment)).split()
+            if service == 'mcp' and not ids:
+                result[service]={'present': False, 'healthy': False}
+                continue
             require(len(ids) == 1, 'Expected one existing container per service')
             rows=loads(self.run([self.config['docker'], 'inspect', ids[0]]))
             require(type(rows) is list and len(rows) == 1, 'Invalid container inspect')
             row=rows[0]
             labels=row.get('Config', {}).get('Labels', {})
             require(labels.get('com.docker.compose.project') == self.projects[environment] and labels.get('com.docker.compose.service') == service, 'Container project identity mismatch')
+            if service == 'mcp':
+                self.validate_mcp_runtime(row, row['Image'])
             result[service]={'containerId': row['Id'], 'imageId': row['Image'], 'healthy': row.get('State', {}).get('Running') is True and row.get('State', {}).get('Health', {}).get('Status') == 'healthy'}
+            if service == 'mcp':
+                result[service].update(present=True, startedAt=row.get('State', {}).get('StartedAt'), restartCount=row.get('RestartCount'))
+                self.mcp_runtime_identity(result[service])
         return result
     def deployment_failure_details(self, job):
         details=list(job.get('errorDetails', [])) + list(getattr(self, 'last_failure_details', []))
@@ -487,6 +641,9 @@ class Release:
         with self.lock('operation-dev', blocking=False):
             return self.plan(secrets.token_hex(16), 'dev', body['head'])
     def plan(self, key, environment, head, images=None, release=None):
+        mcp_required=self.mcp_enabled(environment)
+        if mcp_required:
+            self.mcp_preflight(build=images is None)
         if environment == 'test' and self.database_enabled():
             for path in self.state.glob('job-*.json'):
                 prior=loads(secure(path).read_text())
@@ -497,7 +654,8 @@ class Release:
         try:
             observed=self.observe(environment)
             schema_repair=environment == 'test' and self.database_enabled() and images is not None and release is not None
-            require(observed['db']['healthy'] and (schema_repair or all(x['healthy'] for x in observed.values())), 'Existing services must be healthy')
+            joint_restore=mcp_required and images is not None
+            require(observed['db']['healthy'] and (schema_repair or joint_restore or all(x['healthy'] or (s == 'mcp' and x.get('present') is False) for s, x in observed.items())), 'Existing services must be healthy')
         except Refused as error:
             if str(error) not in ('Expected one existing container per service', 'Existing services must be healthy'):
                 raise
@@ -518,24 +676,31 @@ class Release:
                 raise Refused('Preflight service failure: ' + '；'.join(dict.fromkeys(details)))
             raise
         value={'planId': key, 'environment': environment, 'remote': {'repository': self.profile['repository'], 'branch': self.profile['branch'], 'head': head}, 'expiresAt': int(time.time()) + 300, 'actor': self.user, 'fingerprint': digest(config), 'previous': observed, 'images': images, 'sourceReleaseId': release}
+        if mcp_required:
+            value['mcpRequired']=True
         self.put('plan', key, value)
-        return {k: value[k] for k in ('planId', 'environment', 'remote', 'expiresAt')}
+        result={k: value[k] for k in ('planId', 'environment', 'remote', 'expiresAt')}
+        if mcp_required:
+            result['capabilities']={'devMcpRelease': 2}
+            result['deploymentMode']='compose'
+        return result
     @staticmethod
     def promotion_source(job):
         images=job.get('images')
         head=job.get('head')
         return (job.get('environment') == 'dev' and job.get('status') in ('ready', 'accepted')
                 and type(head) is str and SHA.fullmatch(head) is not None
-                and type(images) is dict and set(images) == {'api', 'web'}
+                and type(images) is dict and set(images) in ({'api', 'web'}, {'api', 'web', 'mcp'})
                 and all(type(image) is str and IMAGE.fullmatch(image) for image in images.values()))
     def promote(self, body):
         obj(body, ['releaseId'], ['releaseId'])
         self.authorize('test')
         source=self.get('job', body['releaseId'])
         require(self.promotion_source(source), 'Successful dev job with images and head required')
-        self.inspect_images(source['images'])
+        images={s: source['images'][s] for s in ('api', 'web')}
+        self.inspect_images(images)
         with self.lock('operation-test', blocking=False):
-            result=self.plan(secrets.token_hex(16), 'test', source['head'], source['images'], body['releaseId'])
+            result=self.plan(secrets.token_hex(16), 'test', source['head'], images, body['releaseId'])
             if self.database_enabled():
                 snapshot=source.get('databaseSchema')
                 require(snapshot is None or type(snapshot) is dict, 'Invalid dev schema snapshot')
@@ -568,18 +733,20 @@ class Release:
         require(not (environment == 'test' and self.database_enabled()), 'Test image-only restore requires database compatibility review')
         require(self.restore_source(source, environment), 'Successful same-environment job required')
         self.inspect_images(source['images'])
+        if self.mcp_enabled(environment):
+            self.mcp_candidate(source)
+            self.mcp_preflight()
         with self.lock('operation-' + environment, blocking=False):
             result=self.plan(secrets.token_hex(16), environment, source['head'], source['images'], body['jobId'])
             plan=self.get('plan', result['planId'])
             plan['operation']='restore'
             self.put('plan', result['planId'], plan)
             return {**result, 'operation': 'restore'}
-    @staticmethod
-    def restore_source(job, environment):
+    def restore_source(self, job, environment):
         return (job.get('environment') == environment and environment in ('dev', 'test')
                 and job.get('status') in ('ready', 'accepted')
                 and type(job.get('head')) is str and SHA.fullmatch(job['head']) is not None
-                and type(job.get('images')) is dict and set(job['images']) == {'api', 'web'}
+                and type(job.get('images')) is dict and set(job['images']) == set(self.app_services(environment))
                 and all(type(v) is str and IMAGE.fullmatch(v) for v in job['images'].values()))
     def new_operation_allowed(self, environment, plan=None):
         jobs=[loads(secure(p).read_text()) for p in self.state.glob('job-*.json')]
@@ -595,6 +762,9 @@ class Release:
                 continue
             db=old.get('database') or {}
             require(not (old.get('maintenance') or (old.get('stage', '').startswith('db-') and old['stage'] != 'db-preflight' and not old.get('recoverySucceeded')) or db.get('retryStatus') in ('maintenance', 'needs-review') or (old['status'] not in ('ready', 'accepted') and db.get('status') in ('backed-up', 'migrating', 'restoring', 'synchronized'))), 'Database recovery blocks new deployment')
+            if self.mcp_enabled(environment) and old['status'] not in ('ready', 'accepted') and (old.get('stage') in ('mcp-applying', 'mcp-health') or (old.get('mcp') or {}).get('status') in ('applying', 'uncertain') or old.get('applicationChanged') and old.get('mcp')):
+                require(plan and plan.get('operation') == 'restore', 'Uncertain Dev MCP release requires read-only reconciliation and explicit bound restore')
+                recovered.append(old['jobId'])
             require(not (old['status'] == 'running' and old.get('stage') in ('applying', 'health')), 'Active worker blocks new deployment')
             if old['status'] in ('pending', 'running', 'uncertain'):
                 pid=old.get('workerPid')
@@ -607,7 +777,7 @@ class Release:
                     require(old['status'] == 'uncertain' or self.queued_expired(old), 'Unresolved job blocks new deployment')
         return recovered
     def start(self, body):
-        obj(body, ['planId', 'confirmation', 'databaseRiskAccepted', 'bundle'], ['planId', 'confirmation', 'databaseRiskAccepted'])
+        obj(body, ['planId', 'confirmation', 'databaseRiskAccepted', 'mcpRestartAccepted', 'bundle'], ['planId', 'confirmation', 'databaseRiskAccepted'])
         require(body['confirmation'] is True and body['databaseRiskAccepted'] is True, 'Explicit confirmation and database risk acknowledgement required')
         key=identifier(body['planId'])
         with self.lock('plans'):
@@ -619,6 +789,14 @@ class Release:
                 job=self.get('job', plan['jobId'])
                 return self.public_job(job)
             require(time.time() <= plan['expiresAt'], 'Plan expired')
+            mcp_required=self.mcp_enabled(plan['environment'])
+            if mcp_required:
+                require(plan.get('mcpRequired') is True and body.get('mcpRestartAccepted') is True, 'Explicit Dev MCP restart and reconnect acknowledgement required')
+                if plan.get('operation') == 'restore':
+                    self.mcp_candidate(self.get('job', plan['sourceReleaseId']))
+                self.mcp_preflight(build=plan.get('operation') != 'restore')
+            else:
+                require('mcpRestartAccepted' not in body, 'Dev MCP acknowledgement is only valid for OA team dev')
             if plan['environment'] == 'dev' and plan.get('operation') != 'restore':
                 require('bundle' in body, 'Dev requires uploaded bundle')
                 verify_bundle(body['bundle'], self.stage)
@@ -629,6 +807,8 @@ class Release:
                 job_id=secrets.token_hex(16)
                 token=secrets.token_hex(32)
                 job={'jobId': job_id, 'planId': key, 'environment': plan['environment'], 'actor': self.user, 'status': 'pending', 'stage': 'queued', 'createdAt': int(time.time()), 'workerToken': token, 'recoveredMaintenance': recovered}
+                if mcp_required:
+                    job['mcpRestartAccepted']=True
                 if plan['environment'] == 'dev' and plan.get('operation') != 'restore':
                     job['bundle']=body['bundle']
                 self.put('job', job_id, job)
@@ -651,7 +831,7 @@ class Release:
             spec=importlib.util.spec_from_file_location('team_release_build', helper)
             module=importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
-            return module.build(self, repo, head, job_id, self.env['DSH_RELEASE_MYSQL_IMAGE'])
+            return module.build(self, repo, head, job_id, self.env['DSH_RELEASE_MYSQL_IMAGE'], mcp_python_image=self.env.get('DSH_RELEASE_MCP_IMAGE'))
         require((repo / 'backend/pom.xml').is_file() and (repo / 'package-lock.json').is_file(), 'Expected backend Maven and root npm layout required')
         for path in repo.rglob('*'):
             require(not path.is_symlink(), 'Symlinks in build context require manual review')
@@ -684,6 +864,11 @@ class Release:
             migrating=False
             maintenance=False
             old_override=None
+            mcp_required=self.mcp_enabled(plan['environment'])
+            mcp_candidate=None
+            application_attempted=False
+            compose_attempted=False
+            environment=plan['environment']
             def database_stage(stage):
                 job.update(stage=stage)
                 self.put('job', key, job)
@@ -698,7 +883,11 @@ class Release:
                     pass
                 self.put('job', key, job)
                 require(time.time() <= plan['expiresAt'], 'Plan expired before worker start')
-                environment=plan['environment']
+                if self.mcp_enabled(environment):
+                    require(job.get('mcpRestartAccepted') is True and plan.get('mcpRequired') is True, 'Dev MCP restart was not acknowledged')
+                    if plan.get('operation') == 'restore':
+                        self.mcp_candidate(self.get('job', plan['sourceReleaseId']))
+                    self.mcp_preflight(build=plan.get('operation') != 'restore')
                 override=self.active_override(environment)
                 old_override=secure(self.roots[environment] / 'compose.override.yaml').read_text() if override else None
                 current=self.config_snapshot(environment, override=override)
@@ -708,11 +897,25 @@ class Release:
                     self.put('job', key, job)
                     with self.checkout(key, plan['remote']['head']) as (repo, _):
                         images=self.build(repo, plan['remote']['head'], key)
+                        require(set(images) == set(self.app_services(environment)), 'Build image set mismatch')
+                        self.inspect_images(images)
+                        if mcp_required:
+                            job['stage']='mcp-preparing'
+                            self.put('job', key, job)
+                            mcp_candidate=self.mcp_metadata(images['mcp'], plan['remote']['head'])
+                            job['mcp']=self.mcp_snapshot(mcp_candidate)
+                            require(job['mcp']['head'] == plan['remote']['head'] and job['mcp']['status'] == 'prepared', 'Dev MCP prepared source mismatch')
+                            self.put('job', key, job)
                 else:
                     source=self.get('job', plan['sourceReleaseId'])
-                    require((self.restore_source(source, environment) if plan.get('operation') == 'restore' else self.promotion_source(source)) and source['images'] == plan['images'] and source['head'] == plan['remote']['head'], 'Promotion source mismatch')
+                    require((self.restore_source(source, environment) if plan.get('operation') == 'restore' else self.promotion_source(source)) and {s: source['images'][s] for s in self.app_services(environment)} == plan['images'] and source['head'] == plan['remote']['head'], 'Promotion source mismatch')
                     images=plan['images']
                     self.inspect_images(images)
+                    if mcp_required:
+                        mcp_candidate=self.mcp_candidate(source)
+                        job['mcp']=self.mcp_snapshot(mcp_candidate)
+                        require(job['mcp']['head'] == plan['remote']['head'], 'Dev MCP restore source mismatch')
+                        self.put('job', key, job)
                 require(digest(self.config_snapshot(environment, override=override)) == plan['fingerprint'] and self.observe(environment) == plan['previous'], 'Deployment changed during build')
                 if environment == 'test' and self.database_enabled():
                     dev_observed=self.observe('dev')
@@ -742,17 +945,22 @@ class Release:
                     self.put('job', key, job)
                     database.restore_network()
                 job.update(stage='applying', previous=plan['previous'], fingerprint=plan['fingerprint'], images=images, head=plan['remote']['head'], marker=secrets.token_hex(16))
+                application_attempted=True
+                if mcp_required:
+                    job['applicationChanged']=True
+                    job['mcp'].update(status='applying', restartUncertain=True)
                 self.put('job', key, job)
-                text=OVERRIDE_HEADER + 'services:\n  api:\n    image: ' + images['api'] + '\n  web:\n    image: ' + images['web'] + '\n'
+                text=OVERRIDE_HEADER + 'services:\n' + ''.join('  ' + s + ':\n    image: ' + images[s] + '\n' for s in self.app_services(environment))
                 atomic(self.roots[environment] / 'compose.override.yaml', text, raw=True)
                 candidate=self.config_snapshot(environment, images, True)
                 baseline=json.loads(json.dumps(current))
-                for service in ('api', 'web'):
+                for service in self.app_services(environment):
                     baseline['services'][service]['image']=images[service]
                 require(candidate == baseline, 'Override changed non-image compose configuration')
                 job['appliedFingerprint']=digest(candidate)
                 self.put('job', key, job)
-                self.compose(environment, ['up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'api', 'web'], images, True)
+                compose_attempted=True
+                self.compose(environment, ['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *self.app_services(environment)], images, True)
                 job['stage']='health'
                 self.put('job', key, job)
                 deadline=time.monotonic() + 180
@@ -760,6 +968,8 @@ class Release:
                     try:
                         observed=self.observe(environment)
                         if self.matches(job, observed):
+                            if mcp_required:
+                                job['mcp']=self.verify_mcp(job['mcp'], job['head'], observed, plan['previous'])
                             break
                     except Refused:
                         pass
@@ -776,7 +986,22 @@ class Release:
                 failed_stage=job.get('stage')
                 details=self.deployment_failure_details(job) if failed_stage in ('applying', 'health') else list(getattr(self, 'last_failure_details', []))
                 details=failure_details('\n'.join([*details, str(error)]))
-                job.update(status='uncertain' if failed_stage in ('applying', 'health') else 'failed', errorDetails=details, error='Server operation failed; inspect read-only reconcile and server diagnostics', finishedAt=int(time.time()))
+                uncertain=application_attempted or failed_stage in ('applying', 'health')
+                if mcp_required:
+                    snapshot=dict(job.get('mcp') or {'head': plan['remote']['head'], 'deploymentMode': 'compose',
+                                  'reconnectRequired': False, 'authAcceptance': 'pending-reconnect'})
+                    snapshot['status']='uncertain' if uncertain else 'failed'
+                    snapshot['reconnectRequired']=False
+                    snapshot['restartUncertain']=compose_attempted
+                    job['mcp']=snapshot
+                    if application_attempted:
+                        try:
+                            job['observed']=self.observe(environment)
+                            snapshot['reconnectRequired']=self.mcp_restart_changed(plan['previous'], job['observed'])
+                            snapshot['restartUncertain']=False
+                        except Exception:
+                            job.pop('observed', None)
+                job.update(status='uncertain' if uncertain else 'failed', errorDetails=details, error='Server operation failed; inspect read-only reconcile and server diagnostics', finishedAt=int(time.time()))
                 if maintenance and database is not None:
                     job['maintenance']=True
                     self.put('job', key, job)
@@ -796,7 +1021,9 @@ class Release:
                 self.put('job', key, job)
     @staticmethod
     def matches(job, observed):
-        return all(observed[s]['healthy'] and observed[s]['imageId'] == job['images'][s] for s in ('api', 'web')) and observed['db'] == job['previous']['db']
+        return (set(job.get('images', {})) in ({'api', 'web'}, {'api', 'web', 'mcp'})
+                and all(observed.get(s, {}).get('healthy') is True and observed[s].get('imageId') == image for s, image in job['images'].items())
+                and observed.get('db') == job.get('previous', {}).get('db'))
     def status(self, body):
         obj(body, ['jobId'])
         if 'jobId' in body:
@@ -837,6 +1064,14 @@ class Release:
         result['updatedAt']=updated
         end=job.get('finishedAt', updated if job['status'] in ('ready', 'accepted', 'failed', 'uncertain') else int(time.time()))
         result['elapsedSeconds']=max(0, end - created)
+        if type(job.get('mcp')) is dict:
+            try:
+                result['mcp']=Release.mcp_snapshot(job['mcp'], bound=False)
+            except (Refused, TypeError, ValueError):
+                result['mcp']={'status': 'uncertain', 'authAcceptance': 'pending-reconnect'}
+        if type(job.get('observed')) is dict:
+            result['observed']={service: {key: row[key] for key in ('containerId', 'imageId', 'healthy', 'present', 'startedAt', 'restartCount') if key in row}
+                                for service, row in job['observed'].items() if service in ('api', 'web', 'mcp', 'db') and type(row) is dict}
         if 'database' in job:
             database=job['database'] or {}
             result['database']={'status': database.get('status')}
@@ -858,6 +1093,7 @@ class Release:
             code='DELIVERY_UNCERTAIN' if job['status'] == 'uncertain' else 'BUILD_FAILED' if job.get('stage') == 'building' else 'RELEASE_FAILED'
             details=failure_details('\n'.join(x for x in job.get('errorDetails', []) if isinstance(x, str)))
             stages={'building': '服务器编译', 'applying': '更新服务', 'health': '健康检查',
+                      'mcp-preparing': 'Dev MCP 准备', 'mcp-applying': 'Dev MCP 更新', 'mcp-health': 'Dev MCP 联合检查',
                       'db-preflight': '数据库结构预检查', 'db-maintenance': '进入维护阶段',
                       'db-backup': 'test 数据库备份', 'db-backup-verify': '备份恢复验证',
                       'db-backup-cleanup': '旧备份清理', 'db-migrating': '数据库结构同步'}
@@ -940,7 +1176,16 @@ class Release:
         observed=self.observe(job['environment'])
         override=self.active_override(job['environment'])
         config=self.config_snapshot(job['environment'], override=override)
-        return {**self.observed_public_job(job), 'observed': observed, 'matchesRecordedImages': self.matches(job, observed) if job.get('images') and job.get('previous') else False, 'matchesRecordedCompose': digest(config) == job.get('appliedFingerprint'), 'readOnly': True}
+        result={**self.observed_public_job(job), 'observed': observed, 'matchesRecordedImages': self.matches(job, observed) if job.get('images') and job.get('previous') else False, 'matchesRecordedCompose': digest(config) == job.get('appliedFingerprint'), 'readOnly': True}
+        if self.mcp_enabled(job['environment']):
+            result['matchesRecordedMcp']=False
+            try:
+                result['mcp']=self.verify_mcp(job.get('mcp'), job.get('head'), observed, job.get('previous'))
+                result['matchesRecordedMcp']=True
+            except Exception:
+                if type(result.get('mcp')) is dict:
+                    result['mcp']={**result['mcp'], 'status': 'uncertain'}
+        return result
     def accept(self, body):
         obj(body, ['jobId', 'confirmation'], ['jobId', 'confirmation'])
         require(body['confirmation'] is True, 'Explicit acceptance required')
@@ -952,7 +1197,12 @@ class Release:
             require(job['status'] in ('ready', 'accepted'), 'Only a healthy ready job can be accepted')
             result=self.reconcile({'jobId': key})
             require(result['matchesRecordedImages'] and result['matchesRecordedCompose'], 'Acceptance state drift')
-            self.put('release', key, {'releaseId': key, 'environment': job['environment'], 'accepted': True, 'images': job['images'], 'head': job['head'], 'jobId': key, 'acceptedByUnixUser': self.user})
+            release={'releaseId': key, 'environment': job['environment'], 'accepted': True, 'images': job['images'], 'head': job['head'], 'jobId': key, 'acceptedByUnixUser': self.user}
+            if self.mcp_enabled(job['environment']):
+                require(result.get('matchesRecordedMcp') is True, 'Dev MCP acceptance state drift')
+                job['mcp']=result['mcp']
+                release['mcp']=result['mcp']
+            self.put('release', key, release)
             job.update(status='accepted', releaseId=key)
             self.put('job', key, job)
             return self.public_job(job)

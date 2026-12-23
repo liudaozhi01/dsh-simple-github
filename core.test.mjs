@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { FIXED_REPOSITORY, createService, runCommand, checkRequest, readJson, repositorySlug, githubRemote, parseStatus, validateMerge, redact, chooseDirectory, normalizeCloneRepository, findGh, repositoryPath, assertDistinctPaths } from './core.js';
 import { apply } from './index.js';
+import { errorFeedback, pushFailureMessage } from './error-feedback.js';
 
 test('clone jobs expose real progress, redact logs and retain terminal states',async()=>{
  const parent=await mkdtemp(join(tmpdir(),'clone-progress-'));let finish,optsSeen,argsSeen;
@@ -297,7 +298,7 @@ test('mock gh device login stays asynchronous and exposes only device code, not 
   assert.equal(login.state,'success'); assert.equal(login.code,'ABCD-1234'); assert.equal(login.url,'https://github.com/login/device'); assert.equal(JSON.stringify(login).includes('ghp_secret'),false); service.close();
 });
 test('web handler enforces POST, CSRF, Origin, media type before invoking operations', async () => {
-  let handler; apply({ effect(fn) { fn(); }, webServer:{port:12345,register(value){handler=value.handler;return()=>{};} } });
+  let handler; apply({ effect(fn) { fn(); }, tools:{register(){return()=>{};}}, webServer:{port:12345,register(value){handler=value.handler;return()=>{};} } });
   async function invoke(path,method,headers={}) {
     const req=Object.assign(Readable.from([Buffer.from('{}')]),request({url:path,method,headers:{host:'127.0.0.1:12345',origin:'http://127.0.0.1:12345','content-type':'application/json',...headers}}));
     const result={headers:{},setHeader(k,v){this.headers[k]=v;},writeHead(n){this.status=n;},end(body){this.body=body;}}; await handler(req,result); return result;
@@ -382,6 +383,29 @@ test('push failure retains local commits and redacts errors without force',async
  await assert.rejects(f.invoke(),e=>{assert.match(e.message,/本地提交已保留/);assert.match(e.message,/不要强推/);assert.ok(!e.message.includes('ghp_secret'));return true;});
  assert.notEqual((await f.git(['rev-parse','HEAD'])).stdout.trim(),f.initial);assert.equal((await f.service.inspect(f.directory)).isClean,true);
  assert.equal(f.calls.some(c=>!c.args.includes('worktree')&&c.args.some(a=>a.startsWith('--force'))),false);
+});
+test('workflow scope denial preserves the committed workflow and is never retried or described as uncertain',async()=>{
+  const stderr="To https://github.com/ssal-team/XiAN-OA.git\n ! [remote rejected] dev -> dev (refusing to allow an OAuth App to create or update workflow `.github/workflows/mcp-contract.yml` without `workflow` scope)\nerror: failed to push some refs to 'https://github.com/ssal-team/XiAN-OA.git'";
+  const f=await sharedFixture({push:()=>{throw new Error(stderr+'\nAuthorization: Bearer ghp_secret');}});
+  try {
+    await mkdir(join(f.directory,'.github','workflows'),{recursive:true});
+    await writeFile(join(f.directory,'.github','workflows','mcp-contract.yml'),'name: Contract checks\n');
+    await assert.rejects(f.invoke(),error=>{
+      assert.equal(error.status,403);assert.match(error.message,/本地提交已保留/);
+      assert.doesNotMatch(error.message,/同步 dev|解决冲突|未确认|不确定|ghp_secret/);
+      const text=pushFailureMessage(error),feedback=errorFeedback(text);
+      assert.equal(text,error.message);assert.equal(feedback.code,'WORKFLOW_SCOPE_REQUIRED');
+      assert.match(feedback.message,/GitHub 已拒绝本次推送/);assert.match(feedback.message,/确认是否补充该权限/);
+      assert.doesNotMatch(feedback.message,/同步 dev|解决冲突|未确认|不确定/);return true;
+    });
+    assert.notEqual((await f.git(['rev-parse','HEAD'])).stdout.trim(),f.initial);
+    assert.equal((await f.git(['show','HEAD:.github/workflows/mcp-contract.yml'])).stdout,'name: Contract checks\n');
+    assert.equal((await f.service.inspect(f.directory)).isClean,true);
+    assert.equal(f.calls.filter(c=>c.args.includes('push')).length,1);
+    assert.equal(f.calls.filter(c=>c.args.includes('fetch')).length,1);
+    assert.equal(f.calls.some(c=>c.cmd==='mock-gh'&&c.args[0]==='auth'),false);
+    assert.equal(f.calls.some(c=>c.args.includes('reset')||c.args.includes('revert')||c.args.includes('push')&&c.args.some(a=>a.startsWith('--force'))),false);
+  } finally { await f.service.close(); }
 });
 test('push rechecks preview after account and clean commit snapshot after fetch',async()=>{
  const f=await sharedFixture();f.setAccount(()=>writeFile(join(f.directory,'hello.txt'),'external'));

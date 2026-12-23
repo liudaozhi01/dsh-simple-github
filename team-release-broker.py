@@ -41,7 +41,7 @@ ACTIONS = {
     'check': ({'head'}, {'head'}),
     'promote': ({'releaseId'}, {'releaseId'}),
     'restore': ({'environment', 'jobId'}, {'environment', 'jobId'}),
-    'start': ({'planId', 'confirmation', 'databaseRiskAccepted', 'bundle'}, {'planId', 'confirmation', 'databaseRiskAccepted'}),
+    'start': ({'planId', 'confirmation', 'databaseRiskAccepted', 'mcpRestartAccepted', 'bundle'}, {'planId', 'confirmation', 'databaseRiskAccepted'}),
     'overview': (set(), set()),
     'status': ({'jobId'}, set()),
     'accept': ({'jobId', 'confirmation'}, {'jobId', 'confirmation'}),
@@ -109,8 +109,13 @@ def load_config():
     private(CONFIG)
     require(stat.S_IMODE(CONFIG.stat().st_mode) == 0o600, 'Config must be root-owned 0600')
     value = read_json(CONFIG)
-    require(type(value) is dict and set(value) == {'profile', 'allowedUsers', 'mysqlImage'}, 'Invalid broker config')
+    required = {'profile', 'allowedUsers', 'mysqlImage'}
+    require(type(value) is dict and required <= set(value)
+            and set(value) <= required | {'mcpPythonImage'}, 'Invalid broker config')
     require(type(value['mysqlImage']) is str and PIN.fullmatch(value['mysqlImage']), 'Reviewed MySQL digest required')
+    if 'mcpPythonImage' in value:
+        require(type(value['mcpPythonImage']) is str and PIN.fullmatch(value['mcpPythonImage']),
+                'Reviewed MCP Python digest required')
     private(BUILD)
     private(ENGINE)
     engine = runpy.run_path(str(ENGINE), run_name='broker_validation')
@@ -257,7 +262,8 @@ class Broker:
             # Other project namespaces retain their existing release contract.
             if PROJECT_ID is None:
                 for installed, staged in (('xian-oa-test-database.py', 'database.py'),
-                                          ('xian-oa-test-schema-plan.py', 'schema-plan.py')):
+                                          ('xian-oa-test-schema-plan.py', 'schema-plan.py'),
+                                          ('xian-oa-mcp-compose.py', 'mcp-compose.py')):
                     helper = ENGINE.parent / installed
                     private(helper)
                     with helper.open('rb') as src, (stage / staged).open('xb') as dst:
@@ -269,7 +275,9 @@ class Broker:
                     body['bundle'] = copy_bundle(body['bundle'], uid, stage)
                 else:
                     require('bundle' not in body, 'Test must reuse existing images')
-            result = execute(stage, self.profile, request['action'], body, user, uid, self.config['mysqlImage'])
+            arguments = (stage, self.profile, request['action'], body, user, uid, self.config['mysqlImage'])
+            result = (execute(*arguments, mcp_python_image=self.config['mcpPythonImage'])
+                      if PROJECT_ID is None and 'mcpPythonImage' in self.config else execute(*arguments))
             if request['action'] == 'overview':
                 result = self.public_overview(result, user)
             # A durable job+stage match, NOT response success alone, transfers
@@ -337,10 +345,14 @@ def copy_bundle(bundle, uid, stage):
         os.close(dfd)
     return {**bundle, 'path': str(stage / 'archive.tar.gz')}
 
-def execute(stage, profile, action, body, user, uid, mysql_image):
+def execute(stage, profile, action, body, user, uid, mysql_image, mcp_python_image=None):
     payload = base64.b64encode(json.dumps({'profile': profile, 'action': action, 'body': body}, separators=(',', ':')).encode()).decode()
     require(len(payload) <= 32768, 'Engine request too large')
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SUDO_USER': user, 'SUDO_UID': str(uid), 'DSH_RELEASE_BROKER': '1', 'DSH_RELEASE_MYSQL_IMAGE': mysql_image}
+    if PROJECT_ID is None and mcp_python_image is not None:
+        require(type(mcp_python_image) is str and PIN.fullmatch(mcp_python_image),
+                'Reviewed MCP Python digest required')
+        env['DSH_RELEASE_MCP_IMAGE'] = mcp_python_image
     if PROJECT_ID is not None:
         env['DSH_RELEASE_PROJECT_ID'] = PROJECT_ID
     process = subprocess.Popen(['/usr/bin/python3', '-I', str(stage / 'script.py'), payload], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)

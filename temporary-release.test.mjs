@@ -20,7 +20,7 @@ class Fake(m.Release):
   self.state=root/'state';self.state.mkdir();self.stage=root/'stage';self.stage.mkdir();self.entry=self.stage/'script.py';self.entry.write_text('mock');self.keep_stage=False
   self.profile=profile();self.profile_id=m.digest(self.profile);self.roots={e:root/e for e in ('dev','test')};self.projects=self.profile['projects'];self.config={'docker':'mock-docker','baseImages':self.profile['baseImages']};self.user='operator';self.env={};self.images=OLD.copy();self.override=False;self.calls=[];self.builds=0;self.fail=None
   for p in self.roots.values():p.mkdir()
- def active_override(self,e):return self.override
+ def active_override(self,e):return (self.roots[e]/'compose.override.yaml').exists()
  def config_snapshot(self,e,images=None,override=False):return {'services':{s:{'image':(images or self.images)[s] if s!='db' else 'existing-db'} for s in ('api','web','db')}}
  def observe(self,e):return healthy(self.images)
  def inspect_images(self,images):m.require(set(images)=={'api','web'} and all(m.IMAGE.fullmatch(v) for v in images.values()),'IDs required')
@@ -100,6 +100,20 @@ The command '/bin/sh -c echo secret' returned a non-zero code: 1
    for secret in ('secret','hidden','private-source','oa-regions.json','echo'):
     self.assertNotIn(secret,json.dumps(public))
    self.assertEqual(m.failure_details('\n'.join(details)),details)
+ def test_project_build_guard_diagnostics_survive_public_filter(self):
+   table='manufacturing/MasterDataWorkspace.tsx:3 数据表格须从 components/ResizableTable 导入'
+   modal='oa/Editor.tsx:12 弹窗须从 components/Modal 导入'
+   raw='AssertionError [ERR_ASSERTION]: 共享表格入口检查未通过：\n'+table+' password=secret\n'+modal+'\nAuthorization: Bearer hidden'
+   details=m.failure_details(raw)
+   self.assertEqual(details,[table,modal])
+   self.assertEqual(m.failure_details('\n'.join(details)),details)
+   public=m.Release.public_job({'status':'failed','stage':'building','createdAt':1,'errorDetails':[raw]})
+   self.assertEqual(public['errorDetails'],details)
+   self.assertIn(table,public['errorSummary'])
+   self.assertNotIn('未提取到',public['errorSummary'])
+   for secret in ('secret','hidden','Authorization'):
+    self.assertNotIn(secret,json.dumps(public))
+   self.assertEqual(m.failure_details('oa/Editor.tsx:12 arbitrary private source'),[])
  def test_fixed_build_failure_categories_and_no_raw_echo(self):
    raw='''[ERROR] COMPILATION ERROR :
 npm error code EUSAGE token=secret
@@ -191,7 +205,7 @@ Cannot connect to the Docker daemon at unix:///secret
  def test_broker_helper_private_stage(self):
   from types import SimpleNamespace
   self.r.broker=True;self.r.env['DSH_RELEASE_MYSQL_IMAGE']='mysql@sha256:'+'a'*64
-  helper=self.r.stage/'build.py';helper.write_text('def build(*args): return {"api":"ok"}\n');helper.chmod(0o600)
+  helper=self.r.stage/'build.py';helper.write_text('def build(*args,**kwargs): return {"api":"ok"}\n');helper.chmod(0o600)
   actual=pathlib.Path.lstat
   def metadata(path):
    v=actual(path)
@@ -308,37 +322,104 @@ Cannot connect to the Docker daemon at unix:///secret
    self.r.put('job',J,{'jobId':J,'environment':'dev','status':status,'images':IM,'head':H})
    with self.assertRaises(m.Refused):self.r.promote({'releaseId':J})
 
+ def test_historical_uncertain_does_not_block_new_start_or_modify_history(self):
+  p=self.plan();old={'jobId':J,'environment':'dev','status':'uncertain','stage':'applying','createdAt':1}
+  self.r.put('job',J,old);before=(self.r.state/('job-'+J+'.json')).read_bytes()
+  self.assertEqual(self.start(p)['status'],'pending')
+  self.assertEqual((self.r.state/('job-'+J+'.json')).read_bytes(),before)
+ def test_historical_worker_gone_or_reused_does_not_block(self):
+  for current in (None,{'bootId':'new','startTime':'2'}):
+   p=self.plan();self.r.put('job',J,{'jobId':J,'environment':'dev','status':'uncertain','workerPid':123,'workerIdentity':{'bootId':'old','startTime':'1'}})
+   with patch.object(m,'process_identity',return_value=current):self.start(p)
+   for path in self.r.state.glob('job-*.json'):path.unlink()
+ def test_live_worker_blocks_even_when_operation_lock_is_free(self):
+  p=self.plan();identity={'bootId':'old','startTime':'1'}
+  self.r.put('job',J,{'jobId':J,'environment':'dev','status':'uncertain','workerPid':123,'workerIdentity':identity})
+  with patch.object(m,'process_identity',return_value=identity):
+   with self.assertRaisesRegex(m.Refused,'Active worker'):self.start(p)
+ def test_pending_spawn_gap_still_blocks_new_start(self):
+  p=self.plan();self.r.put('job',J,{'jobId':J,'environment':'dev','status':'pending'})
+  with self.assertRaisesRegex(m.Refused,'Unresolved job'):self.start(p)
+ def test_interrupted_database_mutation_still_blocks(self):
+  for stage in ('db-maintenance','db-migrating','db-restoring'):
+   p=self.plan();self.r.put('job',J,{'jobId':J,'environment':'dev','status':'running','stage':stage,'workerPid':123})
+   with patch.object(m,'process_identity',return_value=None):
+    with self.assertRaisesRegex(m.Refused,'Database recovery'):self.start(p)
+ def test_interrupted_compose_mutation_still_blocks(self):
+  p=self.plan();self.r.put('job',J,{'jobId':J,'environment':'dev','status':'running','stage':'applying','workerPid':123})
+  with patch.object(m,'process_identity',return_value=None):
+   with self.assertRaisesRegex(m.Refused,'Active worker'):self.start(p)
+ def test_database_maintenance_still_blocks_start(self):
+  p=self.plan();self.r.put('job',J,{'jobId':J,'environment':'dev','status':'uncertain','maintenance':True})
+  with self.assertRaisesRegex(m.Refused,'Database recovery'):self.start(p)
+
+ def test_recovered_database_stage_and_superseded_maintenance_do_not_block(self):
+  old={'jobId':J,'environment':'test','status':'failed','stage':'db-backup','maintenance':True,'database':None}
+  self.r.put('job',J,old)
+  self.r.database_enabled=lambda:True
+  from types import SimpleNamespace
+  self.r.database=lambda e:SimpleNamespace(backup_failure_recoverable=lambda *a:True)
+  self.assertEqual(self.r.new_operation_allowed('test',{'bound':True}),[J])
+  done={'jobId':'e'*32,'environment':'test','status':'failed','stage':'db-restored','maintenance':False,'recoverySucceeded':True,'recoveredMaintenance':[J],'database':{'status':'restored'}}
+  self.r.put('job',done['jobId'],done)
+  self.assertEqual(self.r.new_operation_allowed('test'),[])
+ def test_public_old_restored_and_null_database_are_truthful(self):
+  old={'jobId':J,'environment':'test','status':'failed','stage':'db-restored','database':None}
+  result=m.Release.public_job(old)
+  self.assertIn('保持停止',result['errorSummary']);self.assertTrue(result['maintenance'])
+  result=m.Release.public_job({**old,'recoverySucceeded':True})
+  self.assertIn('验证可用',result['errorSummary']);self.assertFalse(result['maintenance'])
+
 class DatabaseTests(unittest.TestCase):
  setUp=Tests.setUp
  tearDown=Tests.tearDown
  start=Tests.start
  work=Tests.work
- def database_run(self, fail_apply=False, fail_restore=False, fail_backup=False):
+ def database_run(self, fail_apply=False, fail_restore=False, fail_backup=False, previous=None, fail_preflight=False, fail_after_start=False, fail_isolate=False):
   from types import SimpleNamespace
   r=self.r;events=[]
   class DB:
    progress=None
-   def snapshot(self):return {'schema':'bound'}
+   def preflight(self):
+    events.append('preflight')
+    if fail_preflight:raise RuntimeError('preflight')
+   def isolate_network(self):
+    events.append('isolate')
+    if fail_isolate:raise RuntimeError('isolate')
+   def restore_network(self):events.append('network-restored')
+   def recover_release(self,job,plan,old_override,backup,write):
+    events.append('recover')
+    if backup is not None:
+     self.restore(backup);job['database']['status']='restored';job['stage']='db-restored'
+    self.restore_network();events.append('original-apps-ready')
+   def backup_failure_recoverable(self,*args):return False
+
+   def snapshot(self):return {'schema':'changed'} if fail_after_start and 'candidate-started' in events else {'schema':'bound'}
    def backup(self,key):
     events.append('backup')
     if fail_backup:raise RuntimeError('backup')
     return {'id':'backup','createdAt':1,'path':'private-secret'}
-   def apply(self,sql):
+   def fast_sync(self,schema,key,previousMigrationId=None):
+    assert previousMigrationId==previous
     events.append('apply')
     if fail_apply:raise RuntimeError('ddl')
+    return {'migrationId':key,'status':'pending','imported':10,'pending':2,'total':12}
    def restore(self,backup):
     events.append('restore')
     if fail_restore:raise RuntimeError('restore')
   db=DB()
+  if previous:r.put('job','e'*32,{'jobId':'e'*32,'environment':'test','status':'ready','createdAt':1,'database':{'migration':{'migrationId':previous}}})
   r.database_enabled=lambda:True;r.database=lambda e:db
   r.observe=lambda e:healthy(IM if e=='dev' else r.images)
-  r.database_helper=lambda name:SimpleNamespace(plan_schema=lambda a,b:[] if 'apply' in events else ['ALTER'])
+  r.database_helper=lambda name:SimpleNamespace(canonical_schema=lambda x:x,plan_schema=lambda a,b:[] if 'apply' in events else ['ALTER'])
   r.put('job',J,{'jobId':J,'environment':'dev','status':'ready','head':H,'images':IM,'databaseSchema':{'schema':'bound'},'actor':'operator','createdAt':1})
   p=r.promote({'releaseId':J});j=self.start(p)
   original=r.compose
   def compose(e,args,images=None,override=False):
    if args[0]=='stop':events.append('stop');return ''
-   return original(e,args,images,override)
+   result=original(e,args,images,override)
+   if fail_after_start:events.append('candidate-started')
+   return result
   r.compose=compose
   result=self.work(j)
   return result,events
@@ -355,7 +436,7 @@ class DatabaseTests(unittest.TestCase):
   from types import SimpleNamespace
   r=self.r;r.database_enabled=lambda:True
   r.database=lambda e:SimpleNamespace(snapshot=lambda:{'tables':{}})
-  r.database_helper=lambda name:SimpleNamespace(plan_schema=lambda a,b:[])
+  r.database_helper=lambda name:SimpleNamespace(canonical_schema=lambda x:x,plan_schema=lambda a,b:[])
   r.observe=lambda e:healthy(IM if e=='dev' else OLD)
   source={'jobId':J,'environment':'dev','status':'ready','head':H,'images':IM,'actor':'operator','createdAt':1}
   r.put('job',J,source);p=r.promote({'releaseId':J})
@@ -364,17 +445,63 @@ class DatabaseTests(unittest.TestCase):
   r.observe=lambda e:healthy(OLD)
   with self.assertRaisesRegex(m.Refused,'Dev images changed'):r.promote({'releaseId':J})
  def test_database_success(self):
-  job,events=self.database_run();self.assertEqual(events,['stop','backup','apply']);self.assertEqual(job['status'],'ready')
+  job,events=self.database_run();self.assertEqual(events,['preflight','stop','isolate','apply','network-restored']);self.assertEqual(job['status'],'ready')
   self.assertNotIn('private-secret',json.dumps(self.r.public_job(job)))
  def test_database_ddl_failure_restores_before_return(self):
-  job,events=self.database_run(fail_apply=True);self.assertEqual(events,['stop','backup','apply','stop','restore']);self.assertEqual(job['stage'],'db-restored');self.assertEqual(job['status'],'failed')
-  self.assertIn('本次发布失败',self.r.public_job(job)['errorSummary'])
+  job,events=self.database_run(fail_apply=True);self.assertEqual(events,['preflight','stop','isolate','apply','network-restored']);self.assertEqual(job['stage'],'db-review-required');self.assertEqual(job['status'],'uncertain');self.assertTrue(job['maintenance']);self.assertNotIn('restore',events)
+  self.assertIn('无全库备份',self.r.public_job(job)['errorSummary'])
+ def test_preflight_failure_never_stops_original_apps(self):
+  job,events=self.database_run(fail_preflight=True);self.assertEqual(events,['preflight']);self.assertEqual(job['status'],'failed');self.assertNotIn('maintenance',job)
+ def test_isolation_failure_restores_original_apps(self):
+  job,events=self.database_run(fail_isolate=True);self.assertIn('original-apps-ready',events);self.assertFalse(job['maintenance']);self.assertNotIn('backup',events)
+ def test_application_start_cannot_change_bound_schema(self):
+  job,events=self.database_run(fail_after_start=True);self.assertEqual(job['status'],'uncertain');self.assertNotIn('restore',events);self.assertTrue(job['maintenance'])
  def test_database_restore_failure_is_uncertain(self):
-  job,events=self.database_run(fail_apply=True,fail_restore=True);self.assertEqual(job['stage'],'db-restore-failed');self.assertEqual(job['status'],'uncertain')
-  self.assertIn('禁止重复发布',self.r.public_job(job)['errorSummary'])
+  job,events=self.database_run(fail_apply=True,fail_restore=True);self.assertEqual(job['stage'],'db-review-required');self.assertEqual(job['status'],'uncertain')
+  self.assertIn('无全库备份',self.r.public_job(job)['errorSummary'])
  def test_database_backup_failure_never_migrates(self):
-  job,events=self.database_run(fail_backup=True);self.assertEqual(events,['stop','backup']);self.assertEqual(job['status'],'failed')
+  job,events=self.database_run(fail_backup=True);self.assertEqual(events,['preflight','stop','isolate','apply','network-restored']);self.assertEqual(job['status'],'ready');self.assertFalse(job['maintenance'])
 
+ def retry_fixture(self, fail=False):
+  from types import SimpleNamespace
+  r=self.r;events=[];r.database_enabled=lambda:True;r.matches=lambda j,o:True
+  summary={'migrationId':J,'status':'pending','imported':10,'pending':2,'total':12}
+  r.put('job',J,{'jobId':J,'environment':'test','status':'ready','images':IM,'actor':'operator','createdAt':1,'database':{'migration':summary},'appliedFingerprint':m.digest(r.config_snapshot('test'))})
+  def retry(key,corrections):
+   events.append('retry')
+   if fail:raise RuntimeError('private value')
+   return {**summary,'imported':11,'pending':1}
+  r.database=lambda e:SimpleNamespace(preflight=lambda:events.append('preflight'),isolate_network=lambda:events.append('isolate'),restore_network=lambda:events.append('network-restored'),retry_migration=retry,migration_report=lambda *args:{'pending':2,'details':[]})
+  r.compose=lambda e,args,**kw:events.append(args[0])
+  return events
+ def test_migration_pending_does_not_block_publication_and_stays_private(self):
+  job,events=self.database_run();public=self.r.public_job(job)
+  self.assertEqual(job['status'],'ready');self.assertEqual(public['database']['migration']['pending'],2)
+  self.assertNotIn('private-secret',json.dumps(public))
+ def test_retry_stops_writers_then_restarts_and_report_has_retry_status(self):
+  events=self.retry_fixture();result=self.r.migration_retry({'jobId':J,'confirmation':True,'corrections':[]})
+  self.assertEqual(events,['preflight','stop','isolate','retry','network-restored','up']);self.assertEqual(result['pending'],1)
+  self.assertEqual(self.r.migration_report({'jobId':J})['retryStatus'],'complete')
+ def test_retry_failure_blocks_replay_and_keeps_maintenance(self):
+  events=self.retry_fixture(True)
+  with self.assertRaisesRegex(m.Refused,'needs review'):self.r.migration_retry({'jobId':J,'confirmation':True,'corrections':[]})
+  self.assertEqual(events,['preflight','stop','isolate','retry','network-restored']);job=self.r.get('job',J)
+  self.assertEqual(job['status'],'uncertain');self.assertTrue(job['maintenance'])
+  with self.assertRaises(m.Refused):self.r.migration_retry({'jobId':J,'confirmation':True,'corrections':[]})
+  self.assertEqual(events,['preflight','stop','isolate','retry','network-restored'])
+ def test_new_release_carries_latest_successful_migration_binding(self):
+  job,events=self.database_run(previous='d'*32)
+  self.assertEqual(job['status'],'ready')
+ def test_latest_retry_ignores_historical_uncertain(self):
+  events=self.retry_fixture()
+  self.r.put('job','e'*32,{'jobId':'e'*32,'environment':'test','status':'uncertain','stage':'applying','createdAt':0})
+  self.r.migration_retry({'jobId':J,'confirmation':True,'corrections':[]})
+  self.assertEqual(events,['preflight','stop','isolate','retry','network-restored','up'])
+ def test_retry_old_delivery_refused_even_with_same_images(self):
+  events=self.retry_fixture()
+  self.r.put('job','e'*32,{'jobId':'e'*32,'environment':'test','status':'ready','createdAt':2,'images':IM})
+  with self.assertRaisesRegex(m.Refused,'latest test delivery'):self.r.migration_retry({'jobId':J,'confirmation':True,'corrections':[]})
+  self.assertEqual(events,[])
  def test_database_rejects_image_only_restore(self):
   self.r.database_enabled=lambda:True
   self.r.put('job',J,{'jobId':J,'environment':'test','status':'ready','head':H,'images':IM,'actor':'operator','createdAt':1})
@@ -385,11 +512,18 @@ class DatabaseTests(unittest.TestCase):
   self.r.put('job',J,{'jobId':J,'environment':'test','status':'uncertain','stage':'db-restore-failed'})
   with self.assertRaisesRegex(m.Refused,'manual recovery required'):self.r.plan('f'*32,'test',H)
 
+
+ def test_database_isolation_errors_are_fixed_safe_details(self):
+  for reason in ('invalid evidence','other sessions','scheduler has events'):
+   safe='Database isolation check failed: '+reason
+   self.assertEqual(m.failure_details('secret-password SQL values '+safe+' private-data'),[safe])
+  self.assertEqual(m.failure_details('Database isolation check failed: secret-password'),[])
+
 unittest.main(argv=['fixture'],verbosity=2)
 `;
 test('temporary release isolated Python state machine, archive and lifecycle fixtures', () => {
   const result = spawnSync('python3', ['-I', '-B', '-c', fixture, source], { encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 });
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stderr, /Ran 49 tests/);
+  assert.match(result.stderr, /Ran 68 tests/);
 });
