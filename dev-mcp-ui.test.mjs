@@ -48,7 +48,7 @@ function oaWarning(text) {
   assert.match(text, /仅(?:发布|恢复) OA 前端和后端/); assert.match(text, /MCP 暂停/); assert.doesNotMatch(text, /重启|令牌/);
 }
 test('dev publish confirms OA-only release without MCP restart', () => fixture(async ({ click, calls, confirmations }) => {
-  await click('发布 dev'); oaWarning(confirmations[0]);
+  await click('发布 dev'); assert.equal(confirmations[0],'确认发布到开发环境？\n数据库变更无法随程序回退。');
   assert.equal(Object.hasOwn(calls.find(call => call.url.endsWith('/docker-start')).body, 'mcpRestartAccepted'), false);
 }));
 for (const planError of ['服务器尚不支持 OA 独立发布，请管理员升级受控发布入口并完成迁移；本次未上传源码或提交任务。', '检测到遗留 MCP 服务配置，请管理员先完成 OA 独立发布迁移，再重新检查。']) {
@@ -60,7 +60,7 @@ for (const planError of ['服务器尚不支持 OA 独立发布，请管理员�
   }, { planError }));
 }
 test('cancelled dev publish never submits', () => fixture(async ({ click, calls, confirmations }) => {
-  await click('发布 dev'); oaWarning(confirmations[0]);
+  await click('发布 dev'); assert.equal(confirmations[0],'确认发布到开发环境？\n数据库变更无法随程序回退。');
   assert.equal(calls.filter(call => call.url.endsWith('/docker-start')).length, 0);
 }, { confirmed: false }));
 const historical = { jobId: 'old-job', environment: 'dev', status: 'delivered', head: HEAD, createdAt: 1,
@@ -114,7 +114,7 @@ test('verified no-change Compose release never claims connection tokens expired'
   const text = all(root).map(node => node.textContent).join('\n');
   assert.match(text, /运行版本已核验/);
   assert.doesNotMatch(text, /原连接令牌已失效|原连接令牌可能失效/);
-  const record = all(root).find(node => node.children.some(child => child.textContent === '最近任务记录'));
+  const record = all(root).find(node => node.className === 'sg-operation-entry');
   const recordText = all(record).map(node => node.textContent).join('\n');
   assert.match(recordText, /不包含登录后的业务验收；请核对 MCP 专用会话/);
   assert.doesNotMatch(recordText, /重新连接后|重新登录连接/);
@@ -132,7 +132,7 @@ const unpairedSnapshots = [
   ['unverified image', { ...historical.mcp, status: 'uncertain' }],
 ];
 for (const [reason, mcp] of unpairedSnapshots) test('OA restore does not depend on historical MCP metadata: ' + reason, () => fixture(async ({ root, click, calls, confirmations }) => {
-  assert.ok(all(root).some(node => node.textContent === 'dev 版本历史（1）'));
+  assert.equal(all(root).filter(node=>node.className==='sg-operation-entry').length,1);
   assert.ok(all(root).some(node => node.textContent === '旧版记录／配套待核对'));
   await click('恢复到此版本'); oaWarning(confirmations[0]);
   assert.deepEqual(calls.find(call => call.url.endsWith('/docker-start')).body, { planId: 'plan-one', confirmation: true, databaseRiskAccepted: true });
@@ -140,6 +140,36 @@ for (const [reason, mcp] of unpairedSnapshots) test('OA restore does not depend 
 
 const oaJob = { jobId: 'oa-job', environment: 'dev', status: 'delivered', head: HEAD, deploymentMode: 'oa-only',
   images: { api: historical.images.api, web: historical.images.web } };
+test('older failure remains in operation log, not in deployment results after a later success',()=>fixture(async({root,click,setJobs})=>{
+  const failure={...oaJob,jobId:'prior',createdAt:1,status:'failed',stage:'building',errorSummary:'旧任务构建失败'};
+  setJobs([failure]);await click('远程部署');
+  const remote=()=>all(root).find(n=>n.attributes['data-view']==='remote');
+  assert.ok(all(remote()).some(n=>n.textContent==='旧任务构建失败'));
+  setJobs([{...oaJob,createdAt:2},failure]);await click('远程部署');
+  assert.ok(!all(remote()).some(n=>n.textContent==='旧任务构建失败'||n.textContent==='恢复到此版本'));
+  await click('操作记录');const old=all(root).find(n=>n.sgDisclosureKey==='operation-prior');
+  assert.equal(old.open,false);assert.ok(all(old).some(n=>n.textContent==='旧任务构建失败'));
+  assert.ok(!all(old).some(n=>n.textContent==='恢复到此版本'));
+}));
+test('successful release shows the environment first, keeping its technical record collapsed', () => fixture(async ({ root }) => {
+  const remote=all(root).find(n=>n.attributes['data-view']==='remote');
+  assert.ok(all(remote).some(n=>n.textContent==='开发环境发布成功'));
+  assert.ok(!all(remote).some(n=>/发布规则|任务详情|MCP 暂停/.test(n.textContent)));
+}, { jobs: [oaJob] }));
+test('a failed release keeps diagnosis and copying visible above the environment, even when a later refresh fails', () => fixture(async ({ root, click }) => {
+  const remote = () => all(root).find(n => n.attributes['data-view'] === 'remote');
+  const visible = node => node.tagName === 'details' && !node.open ? [] : [node, ...node.children.flatMap(visible)];
+  const items = visible(remote()).map(n => n.textContent);
+  assert.ok(items.includes('开发环境发布失败'));assert.ok(items.includes('构建失败：类型不匹配'));
+  assert.ok(items.indexOf('构建失败：类型不匹配') < items.indexOf('发布 dev'));
+  assert.ok(items.includes('复制排查信息'));
+  assert.ok(!items.includes('任务编号'));
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, options) => url.endsWith('/docker-overview') ? { ok:false, status:503, json:async()=>({ error:'环境检查失败' }) } : original(url,options);
+  await click('远程部署');
+  assert.ok(visible(remote()).some(n => n.textContent.includes('环境检查失败')));
+  assert.ok(visible(remote()).some(n => n.textContent === '构建失败：类型不匹配'));
+}, { jobs: [{ ...oaJob, status: 'failed', stage: 'building', errorSummary: '构建失败：类型不匹配' }] }));
 test('OA-only two-image release shows OA success and restores without MCP', () => fixture(async ({ root, click, calls, confirmations }) => {
   const text = all(root).map(node => node.textContent).join('\n');
   assert.match(text, /dev · OA 部署成功/); assert.match(text, /MCP 暂停/);
@@ -172,7 +202,7 @@ test('latest inactive uncertain MCP blocks new dev publish, but permits explicit
 test('a later verified success clears the previous uncertain MCP new-publish block', () => fixture(async ({ root, node, click, setJobs, calls }) => {
   assert.equal(node('发布 dev').disabled, true);
   setJobs([{ ...historical, jobId: 'later-success', createdAt: 3 }, uncertain, historical]);
-  await click('刷新镜像历史');
+  await click('刷新记录');
   assert.notEqual(node('发布 dev').disabled, true);
   assert.notEqual(node('发布 test').disabled, true);
   assert.equal(all(root).some(node => /上次切换结果待核对.*请勿重复发布/.test(node.textContent)), false);
@@ -180,3 +210,12 @@ test('a later verified success clears the previous uncertain MCP new-publish blo
   assert.equal(calls.filter(call => call.url.endsWith('/docker-plan')).length, 1);
   assert.equal(calls.filter(call => call.url.endsWith('/docker-start')).length, 1);
 }, { jobs: [uncertain, historical] }));
+
+test('release history pages by five, refresh resets to the first page',()=>fixture(async({root,click})=>{
+ await click('操作记录');
+ const ids=()=>all(root).filter(n=>n.className==='sg-operation-entry').map(n=>n.sgDisclosureKey);
+ assert.equal(ids().length,5);assert.equal(ids()[0],'operation-id0');
+ await click('下一页');assert.deepEqual(ids(),['operation-id5']);
+ await click('上一页');assert.equal(ids()[0],'operation-id0');
+ await click('下一页');await click('刷新记录');assert.equal(ids()[0],'operation-id0');
+},{jobs:Array.from({length:6},(_,i)=>({...oaJob,jobId:'id'+i}))}));

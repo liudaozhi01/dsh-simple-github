@@ -1,5 +1,6 @@
-import {errorFeedback,pushFailureMessage} from './error-feedback.js?v=0.15.43';
-import {schemaReviewMessage} from './schema-review-message.js?v=0.15.43';
+import {createConfirmation} from './confirmation.js?v=0.15.48';
+import {errorFeedback,pushFailureMessage} from './error-feedback.js?v=0.15.48';
+import {schemaReviewMessage} from './schema-review-message.js?v=0.15.48';
 export function renderSchemaRefusal(text,make,disclose){
  const marker='数据库结构差异需要人工审查，未执行 SQL、未删除数据。';
  const start=typeof text==='string'?text.indexOf(marker):-1;
@@ -21,10 +22,21 @@ export function mount(root,options={}){
   details.append(summary,pre);node.append(details);
  }
  function el(tag,text,cls){const n=makeElement(cls==='sg-error'&&tag==='p'?'div':tag,cls==='sg-error'?undefined:text,cls);if(cls==='sg-error'&&text!==undefined)showError(n,text);return n;}
- const link=el('link');link.rel='stylesheet';link.href='/simple-github/panel.css?v=0.15.33';
+ const link=el('link');link.rel='stylesheet';link.href='/simple-github/panel.css?v=0.15.48';
+ const confirmation=createConfirmation(root);
+ const ask=async(...args)=>!disposed&&await confirmation.ask(...args)&&!disposed;
  const app=el('main',undefined,'sg-app');root.replaceChildren(link,app);
  let sourceHistory=null,sourcePreview=null,sourceResult=null,sourcePreviewAnchor=null,focusSourcePreview=false;
- async function loadSourceHistory(page=1){sourcePreview=null;sourceResult=null;const result=await api('/source-history',{directory:state.repo.directory,page,...(page>1?{remoteHead:sourceHistory.remoteHead}:{})});if(disposed)return;sourceHistory=result;disclosureState.set('source-history-list',true);}
+ const historyPageSize=5;
+ let releasePage=1;
+ function historyPager(label,page,hasMore,go,total){
+  const prev=button('上一页',()=>go(page-1)),next=button('下一页',()=>go(page+1));
+  prev.disabled ||= page<=1;next.disabled ||= !hasMore;
+  const current=el('span',total?`第 ${page} / ${total} 页`:`第 ${page} 页`,'sg-muted');
+  current.setAttribute('aria-live','polite');
+  const pager=row(prev,current,next);pager.className='sg-history-pager';pager.setAttribute('role','group');pager.setAttribute('aria-label',label);return pager;
+ }
+ async function loadSourceHistory(page=1){sourcePreview=null;sourceResult=null;const result=await api('/source-history',{directory:state.repo.directory,page,pageSize:historyPageSize,...(page>1?{remoteHead:sourceHistory.remoteHead}:{})});if(disposed)return;sourceHistory=result;disclosureState.set('source-history-list',true);}
  let state={user:null,csrfToken:null,directory:'',repo:null,busy:false,pushing:false,pushResult:null,pulling:false,pullResult:null,login:null,clone:null,tab:'code',diff:null},disposed=false,timer,cloneTimer,loginGeneration=0;
  const errors=el('div',undefined,'sg-notice');errors.setAttribute('role','status');
  function displayText(value){return String(value).replace(/https:\/\/github\.com\/[^\s'"<>]+/gi,'[团队仓库]');}
@@ -50,23 +62,51 @@ export function mount(root,options={}){
   function disclosure(key){const node=el('details');node.sgDisclosureKey=key;node.open=disclosureState.get(key)||false;node.ontoggle=()=>{if(app.contains(node))disclosureState.set(key,node.open);};return node;}
  function input(placeholder,value,key=placeholder){const n=el('input');n.placeholder=placeholder;n.sgDraftKey=key;n.value=value===undefined?(drafts.get(key)||''):value;n.disabled=state.busy||state.clone?.state==='running';n.oninput=()=>drafts.set(key,n.value);return n;}
  async function pickDirectory(field,autoOpen=false){const result=await api('/choose-directory',{});if(disposed||result.cancelled)return;drafts.set(field.sgDraftKey,result.directory);if(autoOpen)await openProject(result.directory);else message('保存目录已选定。');}
-  async function openProject(directory){state.directory=directory.trim();resetProject();await inspect();message('项目已打开。');}
+  async function openProject(directory){state.directory=directory.trim();resetProject();await inspect();activeView=lastWorkspace='code';message('');}
  function resetProject(){sourceHistory=null;sourcePreview=null;sourceResult=null;dockerPreview=null;remotePlan=null;drafts.delete('remote-db-risk');noticeStatus='';notified.clear();message('');state.pushResult=null;state.pullResult=null;state.repo=null;state.diff=null;drafts.clear();}
- let activeView='project';
+ let activeView='project',lastWorkspace='code',viewChosen=false;
+ const canRestoreSource=()=>state.user?.name==='刘道志';
  const collaborationBranch=()=>state.project?.branch||'dev';
    const oaAvailable=()=>state.oaDeploymentAvailable!==false;
-  const viewNames={project:'项目',code:'代码同步',remote:'远程部署',recovery:'版本恢复',settings:'设置'};
+  const viewNames={code:'代码同步',remote:'远程部署',recovery:'操作记录'};
   let settingsGrid;
   function section(title,view='project'){const n=el('section',undefined,'sg-section');n.append(el('h3',title));n.hidden=view!==activeView;n.setAttribute('data-view',view);(view==='settings'&&title!=='仓库配置'?settingsGrid:app).append(n);return n;}
   function grid(...nodes){const n=el('div',undefined,'sg-grid');n.append(...nodes);return n;}
   function card(title,...nodes){const n=el('div',undefined,'sg-card');n.append(el('h4',title,'sg-card-head'),...nodes);return n;}
   function fact(label,value){const n=el('span',undefined,'sg-fact');n.append(el('span',label,'sg-fact-label'),value&&typeof value==='object'?value:el('span',String(value??'—'),'sg-fact-value'));return n;}
   function field(label,control){const n=el('label',undefined,'sg-field');n.append(el('span',label),control);return n;}
+ function navigate(view){
+  if(disposed)return;
+  viewChosen=true;
+  if(view==='settings'||view==='project'){
+   if(view===activeView){if(view==='project'&&!state.repo)return;view=lastWorkspace;}
+  }else lastWorkspace=view;
+  activeView=view;clearTimeout(remoteTimer);render();
+  if(view==='code')refreshLocal();
+  if(['remote','recovery'].includes(view)&&oaAvailable()&&(remoteLoaded||remoteFailures))void refreshRemote();
+ }
+ function navButton(view,label,cls){
+  const tab=el('button',label,cls);tab.type='button';tab.sgFocusKey='nav-'+view;tab.setAttribute('data-tab',view);
+  tab.setAttribute('aria-current',view===activeView?'page':'false');tab.onclick=()=>navigate(view);return tab;
+ }
  function renderHeader(){
-  const status=el('div',undefined,'sg-context');status.append(el('strong',state.directory?state.directory.replace(/\\/g,'/').split('/').filter(Boolean).at(-1):'尚未选择项目'),el('span',state.repo?.branch||'未打开','sg-branch'),el('span',state.user?.name||state.user?.login||'未登录','sg-account'));if(state.directory)status.title=state.directory;
-  const nav=el('nav',undefined,'sg-nav');nav.setAttribute('aria-label','协作功能');for(const [view,label] of Object.entries(viewNames)){if((view==='remote'&&!oaAvailable())||(view==='recovery'&&state.user?.name!=='刘道志'))continue;const tab=el('button',label,view===activeView?'sg-nav-active':'');tab.type='button';tab.sgFocusKey='nav-'+view;tab.setAttribute('aria-current',view===activeView?'page':'false');tab.onclick=()=>{activeView=view;clearTimeout(remoteTimer);render();if(['remote','recovery'].includes(view)&&oaAvailable()&&remoteLoaded)void refreshRemote();};nav.append(tab);}nav.style.setProperty?.('--sg-tabs',String(nav.children.length));
+  const status=el('div',undefined,'sg-context');
+  const projectName=state.repo?.directory?.replace(/\\/g,'/').split('/').filter(Boolean).at(-1)||'选择项目';
+  const projectButton=navButton('project',projectName,'sg-project-picker');
+  projectButton.setAttribute('aria-label','项目：'+projectName+'，打开或切换项目');
+  status.append(projectButton);
+  if(state.repo?.branch)status.append(el('span',state.repo.branch,'sg-branch'));
+  const settings=navButton('settings','设置','sg-settings-button');
+  settings.setAttribute('aria-label','设置');
+  status.append(el('span',state.user?.name||state.user?.login||'未登录','sg-account'),settings);
+  const nav=el('nav',undefined,'sg-nav');nav.setAttribute('aria-label','协作功能');
+  for(const [view,label] of Object.entries(viewNames)){
+   if(view==='remote'&&!oaAvailable()||view==='recovery'&&!oaAvailable()&&!canRestoreSource())continue;
+   nav.append(navButton(view,label,view===activeView?'sg-nav-active':''));
+  }
+  nav.style.setProperty?.('--sg-tabs',String(nav.children.length));
   if(state.busy)status.append(el('span','处理中','sg-badge'));const chrome=el('div',undefined,'sg-chrome');chrome.append(status,nav);app.append(chrome);if(errors.textContent)app.append(errors);if(requestProgress&&activeView!=='remote'&&state.clone?.state!=='running')app.append(progressNode(requestProgress.label,requestProgress.percent,requestProgress.note));
-  if(activeView==='code'&&!state.repo){const empty=el('div',undefined,'sg-empty');empty.append(el('h3','先打开一个项目'),el('p','打开本地仓库，或克隆团队仓库。','sg-muted'));const open=el('button','选择项目','sg-primary');open.onclick=()=>{activeView='project';render();};empty.append(open);app.append(empty);}
+  if(activeView==='code'&&!state.repo){const empty=el('div',undefined,'sg-empty');empty.append(el('h3','先打开一个项目'),el('p','打开本地仓库，或克隆团队仓库。','sg-muted'));const open=el('button','选择项目','sg-primary');open.onclick=()=>navigate('project');empty.append(open);app.append(empty);}
  }
   const focusSelector='button,a[href],summary,input,textarea,select';
   const focusableNodes=()=>[...(app.querySelectorAll?.(focusSelector)||[])].filter(n=>!n.closest?.('[hidden]'));
@@ -84,7 +124,7 @@ export function mount(root,options={}){
   const fields={};for(const [key,label] of [['repository','项目 GitHub 仓库地址'],['branch','协作分支'],['updateRepository','插件更新 GitHub 仓库地址']]){const field=input(label,undefined,'admin-'+key);field.setAttribute('aria-label',label);fields[key]=field;}
   const mode=el('select');mode.sgDraftKey='admin-cloneMode';mode.setAttribute('aria-label','克隆范围');for(const [value,label] of [['single','仅指定分支'],['all','全部远程分支']]){const option=el('option',label);option.value=value;mode.append(option);}mode.value=drafts.get('admin-cloneMode')||'single';mode.disabled=state.busy||state.clone?.state==='running';mode.onchange=()=>drafts.set('admin-cloneMode',mode.value);fields.cloneMode=mode;
   const cloneBranch=input('单分支克隆时检出的分支',undefined,'admin-cloneBranch');cloneBranch.setAttribute('aria-label','克隆分支');fields.cloneBranch=cloneBranch;box.append(grid(card('仓库与分支',field('项目仓库',fields.repository),field('协作分支',fields.branch),field('更新来源',fields.updateRepository)),card('克隆',field('克隆范围',mode),field('克隆分支（仅单分支模式）',cloneBranch))));
-  box.append(button('保存包内配置',async()=>{if(!confirm('保存包内配置？\n重载后生效。分发时请用此目录重新打包；不会自动上传。'))return;const config=Object.fromEntries(Object.entries(fields).map(([key,field])=>[key,field.value.trim()]));configuration=await api('/github-config-save',{config,revision:configuration.revision,confirmed:true});message(configuration.message);},true));
+  box.append(button('保存包内配置',async()=>{if(!await ask('保存包内配置？\n重载后生效。分发时请用此目录重新打包；不会自动上传。'))return;const config=Object.fromEntries(Object.entries(fields).map(([key,field])=>[key,field.value.trim()]));configuration=await api('/github-config-save',{config,revision:configuration.revision,confirmed:true});message(configuration.message);},true));
   if(configuration.reloadRequired)box.append(el('p','已保存的配置将在重载后生效。','sg-warning'));
  }
   let update=null,updatePhase='',updateResult=null;
@@ -92,7 +132,7 @@ export function mount(root,options={}){
   async function remindUpdate(candidate){
    if(disposed||!candidate?.available||!candidate.version||remindedVersions.has(candidate.version))return;
    remindedVersions.add(candidate.version);
-   if(confirm(updateConfirmation(candidate))){activeView='settings';await installUpdate(candidate);}
+   if(await ask(updateConfirmation(candidate))){activeView='settings';await installUpdate(candidate);}
   }
   const reconciliation=options.autoInstaller?.reconcile().then(record=>{if(record&&!disposed){updateResult={text:record.message,failed:record.state==='unknown'};render();}}).catch(()=>{});
    function updateConfirmation(candidate){return `安装插件更新：${candidate.currentVersion||'当前版本'} → ${candidate.version}？\n只安装你信任的更新。请先结束运行中的会话任务和插件操作。\n更新可能重载面板，或需要手动重启 DSH。`;}
@@ -106,7 +146,7 @@ export function mount(root,options={}){
   async function installUpdate(confirmedCandidate){
    if(updatePhase==='installing')return;
    const candidate=update;if(!candidate?.available||!candidate.checkId)return;
-   if(confirmedCandidate!==candidate&&!confirm(updateConfirmation(candidate))){updateResult={text:'已取消更新。',failed:false};return;}
+   if(confirmedCandidate!==candidate&&!await ask(updateConfirmation(candidate))){updateResult={text:'已取消更新。',failed:false};return;}
    updatePhase='installing';updateResult=null;render();
    try{const result=await api('/update-install',{checkId:candidate.checkId,confirmed:true});if(disposed)return;
     update=null;
@@ -146,7 +186,7 @@ export function mount(root,options={}){
   async function refreshStatus(generation){const s=await api('/status');if(disposed||(typeof generation==='number'&&generation!==loginGeneration))return;Object.assign(state,{user:s.user,csrfToken:s.csrfToken,ghAvailable:s.ghAvailable,platformInfo:s.environment,project:s.project,githubAdministrator:s.githubAdministrator===true,oaDeploymentAvailable:s.oaDeploymentAvailable!==false});}
  async function pollClone(id){
   try{const result=await api('/clone-status',{id});if(disposed)return;state.clone=result;
-   if(result.state==='success'){state.directory=result.directory;resetProject();await inspect();if(disposed)return;message('克隆完成，项目已打开。');render();return;}
+   if(result.state==='success'){state.directory=result.directory;resetProject();await inspect();if(disposed)return;activeView=lastWorkspace='code';message('克隆完成，项目已打开。');render();return;}
    if(result.state==='error'){message(result.error+'（可能留下未完成目录，请检查后再重试；不会自动删除。）',true);render();return;}
    render();cloneTimer=setTimeout(()=>pollClone(id),800);
   }catch(e){if(disposed)return;message('暂时无法读取克隆状态，正在重试：'+e.message,true);cloneTimer=setTimeout(()=>pollClone(id),2000);}
@@ -155,11 +195,11 @@ export function mount(root,options={}){
   try{const s=await api('/login?id='+encodeURIComponent(id));if(disposed||generation!==loginGeneration)return;const changed=JSON.stringify(state.login)!==JSON.stringify(s);state.login=s;if(s.state==='success'){await refreshStatus(generation);if(disposed||generation!==loginGeneration)return;state.login=null;message('已登录 GitHub。');render();return;}if(s.state==='error'){message(s.error||'登录失败，请重试。',true);render();return;}if(changed&&!state.busy)render();timer=setTimeout(()=>pollLogin(id,generation),2000);}catch(e){if(!disposed&&generation===loginGeneration){message('暂时无法读取授权状态，正在重试：'+e.message,true);timer=setTimeout(()=>pollLogin(id,generation),4000);}}
  }
  function render(){
-  if(disposed)return;if(activeView==='recovery'&&state.user?.name!=='刘道志')activeView='project';if(activeView==='remote'&&!oaAvailable())activeView='project';const focused=app.contains(document.activeElement)?document.activeElement:null;const keyboardNodes=focused?focusableNodes():[],focusKey=focused?focusIdentity(focused):null,focusIndex=focused?keyboardNodes.filter(n=>focusIdentity(n)===focusKey).indexOf(focused):-1,selection=focused&&typeof focused.selectionStart==='number'?[focused.selectionStart,focused.selectionEnd]:null;for(const node of app.querySelectorAll?.('details')||[]){if(node.sgDisclosureKey)disclosureState.set(node.sgDisclosureKey,node.open);}app.replaceChildren();renderHeader();settingsGrid=grid();settingsGrid.className+=' sg-settings-grid';settingsGrid.hidden=activeView!=='settings';app.append(settingsGrid);
+  if(disposed)return;if(!oaAvailable()&&(activeView==='remote'||activeView==='recovery'&&!canRestoreSource()))activeView='code';const focused=app.contains(document.activeElement)?document.activeElement:null;const keyboardNodes=focused?focusableNodes():[],focusKey=focused?focusIdentity(focused):null,focusIndex=focused?keyboardNodes.filter(n=>focusIdentity(n)===focusKey).indexOf(focused):-1,selection=focused&&typeof focused.selectionStart==='number'?[focused.selectionStart,focused.selectionEnd]:null;for(const node of app.querySelectorAll?.('details')||[]){if(node.sgDisclosureKey)disclosureState.set(node.sgDisclosureKey,node.open);}app.replaceChildren();renderHeader();settingsGrid=grid();settingsGrid.className+=' sg-settings-grid';settingsGrid.hidden=activeView!=='settings';app.append(settingsGrid);
   const host=state.platformInfo,isWindows=host?.isWindows===true,isMac=host?.platform==='darwin';
   const account=section('GitHub 账号','settings');
   account.append(row(fact('运行系统',host?.label||'未检测')));
-  if(state.user){account.append(row(el('strong','已登录：'+(state.user.name?state.user.name+'（@'+state.user.login+'）':state.user.login)),button('刷新',refreshStatus),button('退出登录',async()=>{if(!confirm('退出本机 GitHub CLI？\n其他使用 gh 的工具也会退出此账号。'))return;++loginGeneration;clearTimeout(timer);await api('/logout',{});await refreshStatus();message('已退出登录。');})));}
+  if(state.user){account.append(row(el('strong','已登录：'+(state.user.name?state.user.name+'（@'+state.user.login+'）':state.user.login)),button('刷新',refreshStatus),button('退出登录',async()=>{if(!await ask('退出本机 GitHub CLI？\n其他使用 gh 的工具也会退出此账号。'))return;++loginGeneration;clearTimeout(timer);await api('/logout',{});await refreshStatus();message('已退出登录。');})));}
   else{
    account.append(el('p','通过 GitHub 网页登录。'));
    if(state.ghAvailable===false){const install=isWindows?'请在 PowerShell 或终端运行 winget install --id GitHub.cli --exact。':isMac?'请在终端运行 brew install gh。':'请安装适合 DSH 宿主系统的官方 GitHub CLI（gh）。';account.append(el('p','未找到 GitHub CLI。'+install+'安装后重启 DSH。','sg-error'));}
@@ -172,13 +212,14 @@ export function mount(root,options={}){
    }
   }
    const project=section('项目目录','project');
+   project.className+=' sg-project-home';
   const pathExample=isWindows?'C:\\Users\\你的名字\\Projects\\XiAN-OA':isMac?'/Users/你的名字/Projects/XiAN-OA':'/home/你的名字/Projects/XiAN-OA';
   const dir=input(pathExample,drafts.get('project-directory')??state.directory,'project-directory');
   dir.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();void run(()=>openProject(dir.value));}};
    const opened=card('打开本地项目',field('项目目录',dir),row(button('选择目录',()=>pickDirectory(dir,true),true),button('打开',()=>openProject(dir.value))));
    const clone=card('克隆团队仓库',row(fact('检出分支',state.project?.cloneMode==='all'?collaborationBranch():state.project?.cloneBranch||collaborationBranch()),fact('克隆范围',state.project?.cloneMode==='all'?'全部远程分支':'单分支')));const details=disclosure('clone-form');details.append(el('summary','选择保存位置'));
   const parent=input('保存到哪个已有文件夹（绝对路径），例如 '+(isWindows?'C:\\Users\\你的名字\\Projects':isMac?'/Users/你的名字/Projects':'/home/你的名字/Projects'),undefined,'clone-parent');
-  details.append(field('保存目录',parent),row(button('选择目录',()=>pickDirectory(parent))),button('克隆并打开',async()=>{if(!confirm('克隆团队仓库？\n保存位置：'+parent.value))return;const result=await api('/clone',{parentDirectory:parent.value.trim()});state.clone={...result,phase:'正在连接 GitHub…',percent:null,log:''};void pollClone(result.id);},true));clone.append(details);project.append(grid(opened,clone));
+  details.append(field('保存目录',parent),row(button('选择目录',()=>pickDirectory(parent))),button('克隆并打开',async()=>{if(!await ask('克隆团队仓库？\n保存位置：'+parent.value))return;const result=await api('/clone',{parentDirectory:parent.value.trim()});state.clone={...result,phase:'正在连接 GitHub…',percent:null,log:''};void pollClone(result.id);},true));clone.append(details);project.append(grid(opened,clone));
   if(state.clone){const c=state.clone,done=c.state==='success';const progressBox=card(c.state==='running'?'正在克隆':done?'克隆完成':'克隆失败');progressBox.className+=' sg-task';progressBox.setAttribute('aria-live','polite');
     if(done)progressBox.append(el('p','保存位置：'+c.directory));else progressBox.append(el('p',displayText(c.phase||'正在连接 GitHub…')));
     if(!done){const bar=el('progress');bar.max=100;bar.style.width='100%';if(c.percent!=null)bar.value=c.percent;
@@ -189,7 +230,8 @@ export function mount(root,options={}){
     renderCode(repo);
   }
    renderRemoteDeploy();
-   if(activeView==='recovery'&&!state.repo){const source=section('历史源码恢复','recovery');source.append(card('先打开本地项目',row(button('选择项目',async()=>{activeView='project';}))));}
+   if(activeView==='recovery'&&canRestoreSource()&&state.repo)renderSourceRestore(state.repo);
+   if(activeView==='recovery'&&canRestoreSource()&&!state.repo){const source=section('历史源码恢复','recovery');source.append(card('先打开本地项目',row(button('选择项目',async()=>{activeView='project';}))));}
    renderUpdate();
   renderGithubAdministration();
    app.setAttribute('aria-busy',String(state.busy));if(focusKey&&focusIndex>=0){const target=focusableNodes().filter(n=>focusIdentity(n)===focusKey)[focusIndex];if(target&&!target.disabled){target.focus?.({preventScroll:true});if(selection)target.setSelectionRange?.(...selection);}}
@@ -273,12 +315,10 @@ export function mount(root,options={}){
     if(environment==='test'){await refreshRemote();if(!remoteReleaseId)throw new Error('没有可发布的 dev 版本，或 SSH 账号无 test 发布权限。');}
      const plan=await api(environment==='dev'?'/docker-plan':'/docker-promote',environment==='dev'?{}:{releaseId:remoteReleaseId});if(disposed)return;
     if(!plan.planId)throw new Error('服务器没有返回有效发布计划');
-     const version=plan.head||plan.remote?.head;
-     const impact=environment==='test'
-      ?'复用 dev 镜像，不复制 dev 业务数据。\n无全库备份：按 dev 快照同步 test 库结构，保留兼容数据。未迁入的记录保留，之后可修正补导。'
-       :'仅发布 OA 前端和后端，由服务器编译同一提交的源码。\nMCP 暂停，不参与本次发布。';
-     if(!confirm('发布到 '+environment+'？\n版本：'+(version?version.slice(0,12):'与成功 dev 一致')+'\n'+impact+'\n启动时可能更新数据库；回退程序不会撤销数据库变更。'))return;
-    remotePriorJob=dockerJob?.jobId||null;remoteSubmittedAt=Math.floor(Date.now()/1000);remotePhase=environment==='dev'?'正在准备 dev 源码（本机不编译）':'正在提交 test 同镜像发布';render();
+     const target=environment==='dev'?'开发环境':'测试环境';
+     const risk=environment==='test'?'将更新测试库结构，无全库备份，回退程序无法撤销。':'数据库变更无法随程序回退。';
+     if(!await ask(`确认发布到${target}？\n${risk}`,'确认发布'))return;
+     remotePriorJob=dockerJob?.jobId||null;remoteSubmittedAt=Math.floor(Date.now()/1000);remotePhase=environment==='dev'?'正在准备 dev 源码（本机不编译）':'正在提交 test 同镜像发布';render();
      try{const result=await submitRemoteStart({planId:plan.planId,confirmation:true,databaseRiskAccepted:true});if(disposed)return;rememberRemote(result);acceptedJobId=result?.jobId||null;}
     catch(error){if(error.code==='RELEASE_PREPARATION_RUNNING'&&await recoverPreparation())return;if(notSubmitted(error)){remoteUncertain=false;remoteSubmissionError='发布未启动，尚未提交服务器任务：'+error.message;remoteProblem=remoteSubmissionError;return;}remoteUncertain=true;remoteSubmissionError=error.message;remoteProblem='提交未确认。请先核对状态，勿重复发布。';}
    }catch(error){if(!disposed)remoteProblem='发布未启动：'+error.message;}finally{if(!preparationRecovered)remotePhase='';if(!disposed){render();scheduleRemote();}}
@@ -293,7 +333,7 @@ export function mount(root,options={}){
    try{
     const plan=await api('/docker-restore',{environment,jobId:job.jobId});if(disposed)return;
     if(!plan.planId)throw new Error('服务器没有返回有效恢复计划');
-      if(!confirm('恢复 '+environment+' 到 '+(job.head?.slice(0,12)||'版本待核对')+'？\n原发布人：'+(job.actor||'服务器记录')+'\n切换 '+environment+' 的历史镜像，不重新编译，不影响另一环境。'+(environment==='dev'?'\n仅恢复 OA 前端和后端。MCP 暂停，不恢复历史 MCP 镜像。':'')+'\n数据库变更不会自动撤销；旧程序可能不兼容当前数据库。'))return;
+      if(!await ask('恢复 '+environment+' 到 '+(job.head?.slice(0,12)||'版本待核对')+'？\n原发布人：'+(job.actor||'服务器记录')+'\n切换 '+environment+' 的历史镜像，不重新编译，不影响另一环境。'+(environment==='dev'?'\n仅恢复 OA 前端和后端。MCP 暂停，不恢复历史 MCP 镜像。':'')+'\n数据库变更不会自动撤销；旧程序可能不兼容当前数据库。'))return;
     remotePriorJob=dockerJob?.jobId||null;remoteSubmittedAt=Math.floor(Date.now()/1000);remotePhase='正在提交 '+environment+' 版本恢复';render();
      try{const result=await submitRemoteStart({planId:plan.planId,confirmation:true,databaseRiskAccepted:true});if(disposed)return;rememberRemote(result);acceptedJobId=result?.jobId||null;}
     catch(error){if(error.code==='RELEASE_PREPARATION_RUNNING'&&await recoverPreparation())return;if(notSubmitted(error)){remoteUncertain=false;remoteSubmissionError='恢复未启动，尚未提交服务器任务：'+error.message;remoteProblem=remoteSubmissionError;return;}remoteUncertain=true;remoteSubmissionError=error.message;remoteProblem='恢复提交未确认。请先核对状态，勿重复恢复。';}
@@ -328,7 +368,7 @@ export function mount(root,options={}){
    const view=migrationView(job);if(job.jobId!==remoteHistory.find(item=>item.environment==='test')?.jobId||!['delivered','accepted','ready'].includes(job.status)||!canManageRelease()||view.uncertain||inFlight()||remoteBlocked('test'))return;
    let corrections;try{corrections=allPending?[]:migrationCorrections(drafts.get('migration-corrections-'+job.jobId)||'');}catch(error){view.problem=error.message;return;}
    const summary=view.report||migrationSummary(job);if(!summary?.pending)return;
-    if(!confirm('补导 test 数据？\n迁移：'+summary.migrationId+' · 任务：'+job.jobId+'\n'+(allPending?'重试全部 '+summary.pending+' 条待处理记录。':'提交 '+corrections.length+' 条人工修正，并重试待处理记录。')+'\n补导期间将短暂停止 test API / Web，完成后恢复。仅重试待处理记录，已迁入记录不会重复插入。'))return;
+    if(!await ask('补导 test 数据？\n迁移：'+summary.migrationId+' · 任务：'+job.jobId+'\n'+(allPending?'重试全部 '+summary.pending+' 条待处理记录。':'提交 '+corrections.length+' 条人工修正，并重试待处理记录。')+'\n补导期间将短暂停止 test API / Web，完成后恢复。仅重试待处理记录，已迁入记录不会重复插入。'))return;
    view.problem='';view.result='';
    try{const result=safeMigration(await api('/docker-migration-retry',{jobId:job.jobId,confirmation:true,corrections}));if(disposed)return;
     if(!result?.migrationId)throw new Error('invalid retry response');
@@ -367,30 +407,34 @@ export function mount(root,options={}){
    function renderRemoteDeploy(){
     if(!oaAvailable())return;
     const box=section('远程部署','remote');box.className+=' sg-remote-deploy';
-    const recovery=section('历史镜像恢复','recovery');
+    const recovery=section('发布记录','recovery');recovery.className+=' sg-operation-history';
     const dev=button('发布 dev',()=>publishRemote('dev'),true),test=button('发布 test',()=>publishRemote('test'));
      if(inFlight()){dev.disabled=true;test.disabled=true;}
      if(remoteBlocked('dev',true))dev.disabled=true;
     if(remoteBlocked('test',true))test.disabled=true;
     const environments=el('div',undefined,'sg-environments');
      const columns=el('div',undefined,'sg-console-columns');columns.setAttribute('aria-hidden','true');columns.append(el('span','环境'),el('span','最近成功部署'),el('span','操作'));environments.append(columns);
-     const help=disclosure('release-help');help.className='sg-utility';help.append(el('summary','发布规则'),el('p','dev 可由团队 SSH 成员发布；test 仅指定管理员可发布。两环境数据库独立。','sg-muted'),el('p','dev 仅发布 OA 前端和后端，MCP 暂停。','sg-muted'),el('p','test 不做全库备份，直接同步 test 原库为 dev 完整结构并保留兼容数据；待处理行不阻止发布，保留记录与安全原因，人工修正后补导。','sg-warning'),el('p','历史恢复不回退数据库；dev 仅恢复 OA 前后端镜像。','sg-muted'));
-    const recordedJob=dockerJob&&!priorDeploymentIds.has(dockerJob.jobId)?dockerJob:null;
+    const recent=remoteHistory.find(job=>!priorDeploymentIds.has(job.jobId));
+    const recordedJob=dockerJob&&!priorDeploymentIds.has(dockerJob.jobId)&&
+     (ownPending()||remoteUncertain||!recent||recent.jobId===dockerJob.jobId||dockerJob.createdAt>recent.createdAt)?dockerJob:recent;
      const activeJob=[recordedJob,...remoteHistory].find(remoteActive);
      const liveJob=!remotePhase&&!remoteProblem&&!remoteUncertain?activeJob:null;
      const visibleJob=liveJob||recordedJob;
     const hasCurrent=Boolean(remotePhase||liveJob||remoteUncertain||ownPending());
-     const status=card(hasCurrent?'当前任务':remoteProblem?'发布状态':preparation?'提交准备记录':'服务器状态');
+     const status=card(hasCurrent?'当前任务':remoteProblem?'发布状态':'服务器状态');
+     status.className+=' sg-release-result';status.setAttribute('data-state',remoteUncertain||remoteProblem?'uncertain':hasCurrent?'active':'idle');
      if(hasCurrent||remoteProblem)status.className+=' sg-task';status.setAttribute('role','status');status.setAttribute('aria-live','polite');
      if(remotePhase||liveJob)status.append(progressNode(remotePhase?(preparationPolling?(preparationNames[preparation?.stage]||'准备发布'):remotePhase):(liveJob.environment||'dev')+' · '+jobLabel(liveJob),null));
      if(preparationRecovered)status.append(el('p','正在跟踪上一次任务，请勿重复发布。关闭面板不影响后台任务。','sg-muted'));
      if(preparationPolling){status.append(row(fact('准备耗时',seconds(Date.now()-preparationStarted)),...(preparation?[fact('本步骤',seconds(preparation.stageElapsedMs))]:[]),...(preparation?.stage==='source-downloading'&&Number.isFinite(preparation.bytes)?[fact('已下载',(preparation.bytes/1048576).toFixed(1)+' MiB')]:[])));if(preparationUnavailable)status.append(el('p','暂时无法读取进度，仍在等待原请求。','sg-muted'));}
+    const timings=disclosure('preparation-timings');timings.className='sg-release-detail';
     if(preparation){
-      if(!preparationPolling)status.append(row(fact('准备耗时',seconds(preparation.elapsedMs))));
-     if(Array.isArray(preparation.completedStages)&&preparation.completedStages.length){const timings=disclosure('preparation-timings');timings.append(el('summary','准备步骤耗时'));for(const step of preparation.completedStages)if(preparationNames[step.stage])timings.append(el('p',preparationNames[step.stage]+'：'+seconds(step.durationMs),'sg-muted'));status.append(timings);}
+     timings.append(el('summary','准备步骤耗时'));
+     if(!preparationPolling)timings.append(row(fact('准备耗时',seconds(preparation.elapsedMs))));
+     for(const step of Array.isArray(preparation.completedStages)?preparation.completedStages:[])if(preparationNames[step.stage])timings.append(el('p',preparationNames[step.stage]+'：'+seconds(step.durationMs),'sg-muted'));
     }
     if(ownPending()&&!remotePhase&&!remoteProblem)status.append(el('p','服务器已接收任务，正在核对执行状态。','sg-muted'));
-     if(remoteProblem)status.append(renderSchemaRefusal(displayText(remoteProblem),el,disclosure)||el('p',errorFeedback(displayText(remoteProblem)).detail,'sg-warning'));
+     if(remoteProblem)status.append(el('strong',remoteUncertain?'发布结果待核对':remoteProblem.startsWith('发布未启动')?'发布未启动':'发布状态待核对','sg-result-title'),renderSchemaRefusal(displayText(remoteProblem),el,disclosure)||el('p',errorFeedback(displayText(remoteProblem)).detail,'sg-warning'));
     if(remoteUncertain&&!remoteProblem)status.append(el('p','提交结果待核对，请勿重复操作。','sg-warning'));
     const beforeSchemaFailure=!remotePhase&&visibleJob?.environment==='test'&&preDdlFailure(visibleJob)&&!remoteActive(visibleJob)&&!priorDeploymentIds.size&&remoteBlocked()&&!remoteBlocked('test',true);
      if(beforeSchemaFailure)status.append(el('p','上次发布在修改库结构前失败。可重新申请发布，服务器会再次检查。','sg-warning'));
@@ -400,77 +444,133 @@ export function mount(root,options={}){
      if(!hasCurrent&&!remoteProblem&&remoteLoaded&&!visibleJob&&!remoteHistory.length)status.append(el('p','暂无部署记录。','sg-muted'));
     // Historical status never drives a progress bar or masquerades as an active job.
     const record=visibleJob&&!liveJob?card('最近任务记录'):null;
-    if(record)record.className+=' sg-history';
+    if(record){record.className+=' sg-history sg-release-result';record.setAttribute('data-state',visibleJob.status);}
     const jobCard=liveJob?status:record;
+    const details=disclosure('release-job-'+visibleJob?.jobId);details.className='sg-release-detail';
+    details.append(el('summary','任务详情'));
     if(visibleJob&&jobCard){
-     if(!liveJob)jobCard.append(el('strong',(visibleJob.environment||'dev')+' · '+jobLabel(visibleJob)));
-      jobCard.append(row(fact('版本',visibleJob.head?.slice(0,12)||'—'),fact('发布人',visibleJob.actor||visibleJob.user||'服务器记录'),fact('时间',visibleJob.createdAt?new Date(visibleJob.createdAt*1000).toLocaleString():'时间待确认')));
-      if(oaOnly(visibleJob))jobCard.append(el('p','仅部署 OA，MCP 暂停。','sg-muted'));
+     if(!liveJob)jobCard.append(el('strong',(visibleJob.environment||'dev')+' · '+jobLabel(visibleJob),'sg-result-title'));
+     if(['failed','uncertain'].includes(visibleJob.status))jobCard.append(el('p',visibleJob.errorSummary||(visibleJob.status==='failed'?'服务器未提供失败原因。可复制排查信息交给管理员。':'执行结果未确认。可复制排查信息交给管理员。'),'sg-warning'));
+     const meta=row(fact('版本',visibleJob.head?.slice(0,12)||'—'),fact('发布人',visibleJob.actor||visibleJob.user||'服务器记录'));
+     meta.className+=' sg-result-meta';
+     if(Number.isFinite(visibleJob.elapsedSeconds))meta.append(el('span','耗时 '+Math.round(visibleJob.elapsedSeconds)+' 秒','sg-muted'));
+     details.append(meta);
+     details.append(row(fact('时间',visibleJob.createdAt?new Date(visibleJob.createdAt*1000).toLocaleString():'时间待确认'),fact('任务编号',visibleJob.jobId||'—')));
+      if(oaOnly(visibleJob))details.append(el('p','仅部署 OA，MCP 暂停。','sg-muted'));
       else if(visibleJob.environment==='dev'){
        const mcp=visibleJob.mcp;
-       if(mcp){const labels={prepared:'产物已核对',applying:'正在更新',verified:'运行版本已核验',uncertain:'结果待核对',failed:'未通过'};jobCard.append(row(fact('MCP 版本',typeof mcp.head==='string'?mcp.head.slice(0,12):'—'),fact('MCP 状态',mcp.deploymentMode==='compose'?(labels[mcp.status]||'待核对'):'旧版独立服务记录')));
-        if(mcp.deploymentMode==='compose'&&typeof mcp.imageId==='string')jobCard.append(row(fact('MCP 镜像',mcp.imageId.slice(0,19))));
+       if(mcp){const labels={prepared:'产物已核对',applying:'正在更新',verified:'运行版本已核验',uncertain:'结果待核对',failed:'未通过'};details.append(row(fact('MCP 版本',typeof mcp.head==='string'?mcp.head.slice(0,12):'—'),fact('MCP 状态',mcp.deploymentMode==='compose'?(labels[mcp.status]||'待核对'):'旧版独立服务记录')));
+        if(mcp.deploymentMode==='compose'&&typeof mcp.imageId==='string')details.append(row(fact('MCP 镜像',mcp.imageId.slice(0,19))));
         if(mcp.reconnectRequired)jobCard.append(el('p',mcp.status==='verified'?'MCP 运行版本已核验，原连接令牌已失效；请重新登录连接。':'MCP 已请求重启，原连接令牌可能失效；请重新登录连接。','sg-warning'));
-        if(mcp.authAcceptance==='pending-reconnect')jobCard.append(el('p',mcp.reconnectRequired?'运行版本核验不包含登录后的业务验收；重新连接后请核对 MCP 专用会话。':'运行版本核验不包含登录后的业务验收；请核对 MCP 专用会话。','sg-muted'));
-       }else jobCard.append(el('p','该历史记录未包含 MCP 配套验收信息。','sg-muted'));
+        if(mcp.authAcceptance==='pending-reconnect')details.append(el('p',mcp.reconnectRequired?'运行版本核验不包含登录后的业务验收；重新连接后请核对 MCP 专用会话。':'运行版本核验不包含登录后的业务验收；请核对 MCP 专用会话。','sg-muted'));
+       }else details.append(el('p','该历史记录未包含 MCP 配套验收信息。','sg-muted'));
       }
      if(['pending','running','uncertain'].includes(visibleJob.status)&&visibleJob.activity?.state!=='active'&&visibleJob.activity?.state!=='interrupted')jobCard.append(el('p',visibleJob.activity?'未确认进程仍在执行。':'服务器不支持进程核验。','sg-muted'));
-     if(typeof visibleJob.elapsedSeconds==='number')jobCard.append(el('p','耗时 '+Math.round(visibleJob.elapsedSeconds)+' 秒','sg-muted'));
      if(visibleJob.stage==='db-restored'||visibleJob.database?.status==='restored')jobCard.append(el('p','test 数据库已恢复，发布仍失败。','sg-warning'));
-     if(visibleJob.database?.backup?.id)jobCard.append(el('p','数据库备份：'+visibleJob.database.backup.id+(Number.isSafeInteger(visibleJob.database.backup.createdAt)&&visibleJob.database.backup.createdAt>=0&&visibleJob.database.backup.createdAt<=253402300799?' · '+new Date(visibleJob.database.backup.createdAt*1000).toLocaleString():''),'sg-muted'));
-     if(!remoteProblem&&['failed','uncertain'].includes(visibleJob.status))jobCard.append(el('p',visibleJob.errorSummary||'执行结果未确认。可复制排查信息交给管理员。','sg-warning'));
+     if(visibleJob.database?.backup?.id)details.append(el('p','数据库备份：'+visibleJob.database.backup.id+(Number.isSafeInteger(visibleJob.database.backup.createdAt)&&visibleJob.database.backup.createdAt>=0&&visibleJob.database.backup.createdAt<=253402300799?' · '+new Date(visibleJob.database.backup.createdAt*1000).toLocaleString():''),'sg-muted'));
+     jobCard.append(details);
     }
     const diagnostics=el('div',undefined,'sg-diagnostics');
     if(visibleJob||remoteSubmissionError){
      const detail=disclosure('release-diagnostics');detail.className='sg-utility';detail.append(el('summary','排查信息'));
       const info=JSON.stringify({...(visibleJob?{jobId:visibleJob.jobId,environment:visibleJob.environment,deploymentMode:visibleJob.deploymentMode,head:visibleJob.head,status:visibleJob.status,stage:visibleJob.stage,activity:visibleJob.activity,database:diagnosticDatabase(visibleJob.database),mcp:visibleJob.mcp?{head:visibleJob.mcp.head,status:visibleJob.mcp.status,manifestSha256:visibleJob.mcp.manifestSha256,reconnectRequired:visibleJob.mcp.reconnectRequired,authAcceptance:visibleJob.mcp.authAcceptance}:undefined,errorCode:visibleJob.errorCode,errorSummary:visibleJob.errorSummary,errorDetails:visibleJob.errorDetails}:{}),...(remoteSubmissionError?{submissionError:remoteSubmissionError,submissionUncertain:remoteUncertain,priorJobId:remotePriorJob,submittedAt:remoteSubmittedAt}:{})},null,2);
-     detail.append(el('pre',info),button('复制排查信息',async()=>{if(!globalThis.navigator?.clipboard?.writeText)throw new Error('剪贴板不可用，请展开排查信息手动复制。');await navigator.clipboard.writeText(info);message('排查信息已复制。');}));diagnostics.append(detail);
+     const copy=button('复制排查信息',async()=>{if(!globalThis.navigator?.clipboard?.writeText)throw new Error('剪贴板不可用，请展开排查信息手动复制。');await navigator.clipboard.writeText(info);message('排查信息已复制。');});
+     detail.append(el('pre',info));
+     if(remoteProblem||remoteUncertain||['failed','uncertain'].includes(visibleJob?.status))diagnostics.append(copy);else detail.append(copy);
+      if(jobCard&&!remoteProblem&&!remoteUncertain)details.append(detail);else diagnostics.append(detail);
     }
     if(remoteProblem||remoteUncertain||ownPending()||visibleJob?.status==='uncertain')diagnostics.append(button('重新核对状态',async()=>{if(!remoteUncertain&&visibleJob?.jobId)rememberRemote(await api('/docker-reconcile',{jobId:visibleJob.jobId}));remoteFailures=0;await refreshRemote();}));
-    const versionsByEnvironment=[];
     for(const environment of ['dev','test']){
-      const jobs=remoteHistory.filter(job=>job.environment===environment&&job.status==='delivered'&&job.head),latest=jobs[0];
+      const latest=remoteHistory.find(job=>job.environment===environment&&job.status==='delivered'&&job.head);
      const entry=el('div',undefined,'sg-environment');
       const identity=el('div',undefined,'sg-console-identity');
-      const mark=el('span',environment==='dev'?'D':'T','sg-env-mark sg-env-'+environment);mark.setAttribute('aria-hidden','true');
-      const name=el('div',undefined,'sg-environment-name');name.append(el('strong',environment),el('span',environment==='dev'?'开发环境':'测试环境','sg-muted'));identity.append(mark,name);
+      const name=el('div',undefined,'sg-environment-name');name.append(el('strong',environment==='dev'?'开发环境':'测试环境'));identity.append(name);
       const release=el('div',undefined,'sg-environment-release');
       release.append(el('span','最近成功部署','sg-console-mobile-label'));
       if(latest){
-        const version=el('div',undefined,'sg-console-version');const verified=environment!=='dev'||oaOnly(latest)||mcpPairMatches(latest);version.append(el('code',latest.head.slice(0,12)),el('span',oaOnly(latest)?'OA 部署成功':verified?'成功':latest.mcp?'旧版记录／配套待核对':'仅系统（旧记录）',verified?'sg-console-success':'sg-muted'));release.append(version);
-       const meta=[latest.createdAt?new Date(latest.createdAt*1000).toLocaleString('zh-CN',{hour12:false}):'时间待确认',latest.actor||'服务器记录'];
-       if(Number.isFinite(latest.elapsedSeconds))meta.push(Math.round(latest.elapsedSeconds)+' 秒');
+        const version=el('div',undefined,'sg-console-version');version.append(el('code',latest.head.slice(0,12)));
+        if(environment==='dev'&&!oaOnly(latest)&&latest.mcp&&!mcpPairMatches(latest))version.append(el('span','旧版记录／配套待核对','sg-muted'));
+        release.append(version);
+       const meta=[latest.createdAt?new Date(latest.createdAt*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}):'时间待确认',latest.actor||'服务器记录'];
        release.append(el('span',meta.join(' · '),'sg-console-meta'));
       }else release.append(el('span',remoteLoaded?'暂无成功记录':'正在读取记录…','sg-console-meta'));
       const link=environmentLink(environment);link.textContent='访问网站 ↗';link.setAttribute('aria-label','打开 '+environment+' 网站');
       const actions=el('div',undefined,'sg-environment-actions');actions.append(link);
       if(environment==='dev')actions.append(dev);else if(canManageRelease())actions.append(test);else actions.append(el('span','只读','sg-muted'));
       entry.append(identity,release,actions);environments.append(entry);
-      const versions=card(environment+' 镜像');versions.className+=' sg-history';
-      if(environment==='test'&&remoteBlocked('test')&&!remoteBlocked('test',true))versions.append(el('p','上次 test 任务需核对。镜像恢复暂不可用。','sg-warning'));
-     const history=disclosure('release-history-'+environment);history.className='sg-release-history';history.append(el('summary',environment+' 版本历史（'+jobs.length+'）'));
-     if(!jobs.length)history.append(el('p','暂无可恢复的成功镜像。','sg-muted'));
-      for(const job of jobs){const entry=el('div',undefined,'sg-release-history-row');const restore=button('恢复到此版本',()=>restoreRemote(job));restore.disabled=state.busy||inFlight()||remoteBlocked(environment)||(environment==='dev'&&!hasOaImages(job));const info=el('div',undefined,'sg-release-history-info');info.append(el('code',job.head.slice(0,12),'sg-release-version'),el('span',job.actor||'服务器记录','sg-release-actor'),el('time',job.createdAt?new Date(job.createdAt*1000).toLocaleString('zh-CN',{hour12:false}):'时间待确认','sg-release-time'));if(environment==='dev'&&!hasOaImages(job))info.append(el('span','OA 前后端镜像不完整，无法恢复','sg-muted'));entry.append(info);if(canManageRelease())entry.append(restore);history.append(entry);}
-     versions.append(history);versionsByEnvironment.push(versions);
     }
     const recoveryView=activeView==='recovery';
-      if(hasCurrent||remoteProblem||preparation||beforeSchemaFailure||remoteBlocked('test',true)||unresolvedDevMcp()||!remoteLoaded||(!visibleJob&&!remoteHistory.length)) (recoveryView?recovery:box).append(status);
+     const showStatus=hasCurrent||remoteProblem||beforeSchemaFailure||remoteBlocked('test',true)||unresolvedDevMcp()||!remoteLoaded||(!visibleJob&&!remoteHistory.length);
+     if(showStatus)(recoveryView?recovery:box).append(status);
+     if(!recoveryView&&record&&!hasCurrent&&!remoteProblem&&!remoteUncertain&&['delivered','failed','uncertain'].includes(visibleJob.status)){
+      const success=visibleJob.status==='delivered'&&(visibleJob.environment==='test'||oaOnly(visibleJob)||visibleJob.mcp&&mcpPairMatches(visibleJob));
+      const failed=visibleJob.status==='failed';
+      const target=visibleJob.environment==='test'?'测试环境':'开发环境';
+      const result=el('div',undefined,'sg-outcome');
+      result.setAttribute('data-result',success?'success':failed?'failure':'unknown');
+      result.setAttribute('role',failed?'alert':'status');
+      const icon=el('span',success?'✓':failed?'×':'!','sg-outcome-icon');icon.setAttribute('aria-hidden','true');
+      result.append(icon,el('strong',target+(success?'发布成功':failed?'发布失败':'发布结果待核对')));
+      if(visibleJob.createdAt)result.append(el('time',new Date(visibleJob.createdAt*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})));
+      box.append(result);
+      if(failed)record.className+=' sg-outcome-reason';
+     }
+     if(!recoveryView&&record&&visibleJob.status!=='delivered')box.append(record);
      box.append(environments);
-      if(!recoveryView&&record&&(visibleJob.status!=='delivered'||!remoteHistory.some(j=>j.jobId===visibleJob.jobId)||oaOnly(visibleJob)||(visibleJob.environment==='dev'&&visibleJob.mcp))) box.append(record);
     const testJob=remoteHistory.find(job=>job.environment==='test');
-    const utilities=disclosure('release-tools');utilities.className='sg-release-tools';utilities.append(el('summary','部署详情与工具'));
-     if(testJob){const migration=safeMigration(migrationSummary(testJob));const actionable=migration?.pending>0||migrationUnsafe(migration?.retryStatus)||migrationUnsafe(migration?.status)||migrationUnsafe(testJob.database?.retryStatus);const reports=actionable?el('div',undefined,'sg-migration-callout'):utilities;renderMigration(reports,testJob);if(actionable)box.append(reports);}
-     utilities.append(help);box.append(utilities);
+    const utilities=el('div'),migrationReport=el('div');
+    if(record&&visibleJob.status==='delivered'){
+     if(!recoveryView&&visibleJob.mcp?.reconnectRequired&&!oaOnly(visibleJob))box.append(record);else utilities.append(details);
+    }
+    if(preparation)(showStatus?status:utilities).append(timings);
+     if(testJob){const migration=safeMigration(migrationSummary(testJob));const actionable=migration?.pending>0||migrationUnsafe(migration?.retryStatus)||migrationUnsafe(migration?.status)||migrationUnsafe(testJob.database?.retryStatus);const reports=actionable?el('div',undefined,'sg-migration-callout'):migrationReport;renderMigration(reports,testJob);if(actionable)box.append(reports);}
+    diagnostics.className+=' sg-result-actions';
     if(recoveryView){
       if(remoteProblem||remoteUncertain||ownPending()||visibleJob?.status==='uncertain')recovery.append(diagnostics);
-     }else if(visibleJob||remoteSubmissionError||remoteProblem||remoteUncertain)(hasCurrent||remoteProblem?status:visibleJob?.status==='uncertain'?box:utilities).append(diagnostics);
-    recovery.append(row(button('刷新镜像历史',refreshRemote)),grid(...versionsByEnvironment));
+     }else if(visibleJob||remoteSubmissionError||remoteProblem||remoteUncertain)(hasCurrent||remoteProblem?status:['failed','uncertain'].includes(visibleJob?.status)?record:utilities).append(diagnostics);
+    recovery.append(row(button('刷新记录',async()=>{releasePage=1;await refreshRemote();})));
+    if(remoteBlocked('test')&&!remoteBlocked('test',true))recovery.append(el('p','上次 test 任务需核对。镜像恢复暂不可用。','sg-warning'));
+    const history=el('div',undefined,'sg-operation-list');
+    const jobs=remoteHistory.filter(job=>job.jobId&&['dev','test'].includes(job.environment));
+    const pages=Math.max(1,Math.ceil(jobs.length/historyPageSize));
+    releasePage=Math.min(releasePage,pages);
+    for(const job of jobs.slice((releasePage-1)*historyPageSize,releasePage*historyPageSize)){
+     const {environment,jobId}=job;
+     const entry=disclosure('operation-'+jobId);entry.className='sg-operation-entry';entry.setAttribute('data-state',job.status);
+     const summary=el('summary',undefined,'sg-operation-summary');
+     const time=job.createdAt?new Date(job.createdAt*1000).toLocaleString('zh-CN',{hour12:false}):'时间待确认';
+     summary.append(el('span',environment+' · '+jobLabel(job),'sg-operation-label'),el('time',time,'sg-release-time'));
+     const line=el('div',undefined,'sg-release-history-row'),info=el('div',undefined,'sg-release-history-info');
+      if(job.head)info.append(el('code',job.head.slice(0,12),'sg-release-version'));
+      else if(job.mcp?.head)info.append(el('span','MCP '+job.mcp.head.slice(0,12),'sg-muted'));
+     info.append(el('span',job.actor||'服务器记录','sg-release-actor'));
+     if(Number.isFinite(job.elapsedSeconds))info.append(el('span',Math.round(job.elapsedSeconds)+' 秒','sg-muted'));
+     line.append(info);entry.append(summary,line);
+      if(['failed','uncertain'].includes(job.status))entry.append(el('p',job.errorSummary||'服务器未返回具体原因。','sg-warning'));
+      if(recoveryView&&visibleJob?.jobId===jobId&&job.status==='failed'&&!remoteProblem&&!remoteUncertain&&!ownPending())entry.append(diagnostics);
+     if(job.status==='delivered'&&job.head&&canManageRelease()){
+      const restore=button('恢复到此版本',()=>restoreRemote(job));
+      const incomplete=environment==='dev'&&!hasOaImages(job);
+      restore.disabled=restore.disabled||inFlight()||remoteBlocked(environment)||incomplete;
+      if(incomplete)info.append(el('span','OA 前后端镜像不完整，无法恢复','sg-muted'));
+      line.append(restore);
+     }
+     if(jobId===testJob?.jobId&&migrationReport.children.length)entry.append(migrationReport);
+      if(jobId===visibleJob?.jobId&&utilities.children.length)entry.append(utilities);
+      entry.append(el('p','任务编号：'+jobId,'sg-muted'));history.append(entry);
+    }
+    recovery.append(history);
+    if(pages>1)recovery.append(historyPager('发布记录分页',releasePage,releasePage<pages,page=>{releasePage=page;},pages));
     if(['remote','recovery'].includes(activeView)&&!remoteLoaded&&!remoteLoading&&!remoteFailures&&!state.busy)queueMicrotask(()=>void refreshRemote());
    }
   function expected(repo){return {expectedHead:repo.head,expectedFingerprint:repo.fingerprint,expectedBranch:repo.branch,expectedRepository:repo.repository,expectedBaseBranch:repo.baseBranch};}
  function loading(box,text){const node=el('div');node.setAttribute('role','status');node.append(el('p',text));box.append(node);}
  function renderSourceRestore(repo){
-  const branch=collaborationBranch(),box=section('历史源码恢复','recovery'),onBranch=repo.branch===branch;
+  if(!canRestoreSource())return;
+  const branch=collaborationBranch(),container=section('历史源码恢复','recovery'),onBranch=repo.branch===branch;
+  container.className+=' sg-source-recovery';
+  const box=disclosure('source-restore-panel');box.append(el('summary','历史源码恢复'));container.append(box);
+  if(sourcePreview||sourceResult)box.open=true;
   const historyAction=card('选择恢复版本',
    el('p','先读取远程提交，再预览要恢复的版本。预览不会修改源码。','sg-muted'));
   const refresh=button('读取历史提交',()=>loadSourceHistory());
@@ -504,7 +604,7 @@ export function mount(root,options={}){
     review.append(details);
    }
    review.append(row(button('确认恢复并覆盖本地',async()=>{
-    if(!confirm(`将 ${preview.repository} 的 ${preview.branch} 恢复到 ${preview.target}？\n远程会新增恢复提交，不合并当前代码；本地未提交的受管修改会被覆盖。\n未跟踪和忽略文件会保留；路径冲突会停止。服务器镜像和数据库不变。`))return;
+    if(!canRestoreSource()||!await ask(`将 ${preview.repository} 的 ${preview.branch} 恢复到 ${preview.target}？\n远程会新增恢复提交，不合并当前代码；本地未提交的受管修改会被覆盖。\n未跟踪和忽略文件会保留；路径冲突会停止。服务器镜像和数据库不变。`))return;
     sourcePreview=null;sourceHistory=null;state.diff=null;state.pushResult=null;state.pullResult=null;
     try{
      const result=await api('/source-restore',{directory:repo.directory,previewId:preview.previewId,confirmedOverwrite:true});
@@ -519,7 +619,7 @@ export function mount(root,options={}){
   }
   if(sourceHistory){
    const historyList=disclosure('source-history-list');
-   historyList.append(el('summary',`历史提交 · 第 ${sourceHistory.page} 页（${sourceHistory.commits.length} 项）`),
+   historyList.append(el('summary',`历史提交（${sourceHistory.commits.length} 项）`),
     el('p',`远程基线：${sourceHistory.remoteHead}`,'sg-muted'));
    if(!sourceHistory.commits.length)historyList.append(el('p','没有可显示的历史提交。','sg-muted'));
    for(const commit of sourceHistory.commits){
@@ -533,58 +633,64 @@ export function mount(root,options={}){
     }));
     historyList.append(entry);
    }
-   const previous=button('上一页',()=>loadSourceHistory(sourceHistory.page-1)),next=button('下一页',()=>loadSourceHistory(sourceHistory.page+1));
-   previous.disabled=previous.disabled||sourceHistory.page<=1;
-   next.disabled=next.disabled||!sourceHistory.hasMore;
-   historyList.append(row(previous,next));
+   if(sourceHistory.page>1||sourceHistory.hasMore)historyList.append(historyPager('源码提交分页',sourceHistory.page,sourceHistory.hasMore,loadSourceHistory));
    historyAction.append(historyList);
   }
   box.append(historyAction);
  }
  function renderCode(repo){
-  renderSourceRestore(repo);
-  const branch=collaborationBranch(),afterPush=oaAvailable()?'如需在线测试，推送后另行发布 dev。':'请按项目要求完成验证。';
+
+  const branch=collaborationBranch();
   const code=section('代码同步','code'),changes=(repo.changes||[]).filter(c=>!unmerged(c)),onDev=repo.branch===branch;
   const hasConflict=conflicted(repo),known=repo.comparisonKnown===true;
   const ahead=Number.isSafeInteger(repo.ahead)?repo.ahead:0,behind=Number.isSafeInteger(repo.behind)?repo.behind:0,hasChanges=(repo.changes||[]).length>0;
-  const canPush=onDev&&!hasConflict&&(hasChanges||!known||ahead>0);
-  const status=card('分支状态',row(fact('当前分支',repo.branch),fact('协作分支',branch),
-   fact('本地改动',(repo.changes||[]).length+' 个文件'),fact('待推送',known?ahead+' 个提交':'未知'),fact('待同步',known?behind+' 个提交':'未知')),
-   el('p',hasConflict?'本地有未解决的冲突，请先在编辑器处理。':!onDev?'当前不在协作分支。':!known?'远程状态还不确定，建议先同步。':ahead&&behind?'本地和远程都有新提交，推送前会再次检查。':behind?'远程有新提交，建议先同步。':ahead?'本地有未推送的提交。':hasChanges?'本地有待提交的改动。':'本地提交与最近一次获取的远程记录一致。',hasConflict?'sg-warning':'sg-muted'));
-  const sync=card('同步最新代码');
-  if(!onDev){
-   sync.append(el('p',`切换前请保存旧分支的工作。旧分支会保留，但其独有提交不会自动带到 ${branch}；有未提交改动时不能切换。`,'sg-warning'),
-    row(button(`切换到 ${branch}`,async()=>{
-     if(!confirm(`切换到 ${branch}？如果本地没有该分支，将从远程创建。\n旧分支会保留，代码不会自动合并。请先确认旧分支的工作已保存。`))return;
+  const draftKey='commit:'+repo.directory+':'+repo.branch;
+  const formKey='form:'+draftKey,conflictKey='conflict:'+draftKey;
+  const result=state.pushResult||state.pullResult;
+  const needsCheck=!!result?.failed,diverged=known&&behind>0&&(ahead>0||hasChanges);
+  const canPush=onDev&&!hasConflict&&!needsCheck&&known&&behind===0&&(hasChanges||ahead>0);
+  const composing=canPush&&hasChanges&&drafts.has(formKey);
+  const pushed=onDev&&state.pushResult?.pushed&&!needsCheck&&known&&!hasChanges&&!ahead&&!behind;
+  code.className+=' sg-code-home';
+  const headline=state.pushing?'正在推送…':state.pulling?'正在同步…':hasConflict?'有未解决的冲突':!onDev?`当前不在 ${branch} 分支`:needsCheck?(result.conflict?'合并出现冲突':state.pushResult?'推送需核对':'同步需核对'):!known?'远程状态待核对':diverged?'本地和远端都有更新':behind?`${behind} 个提交待同步`:hasChanges?`${changes.length} 个文件待提交`:ahead?`${ahead} 个提交待推送`:pushed?`已推送到 ${branch}`:state.pullResult?'同步完成':'本地与远端记录一致';
+  const sync=card(headline);sync.className+=' sg-result';
+  sync.setAttribute('aria-live','polite');
+  const summary=text=>sync.append(el('p',text,'sg-sync-summary'));
+  if(hasConflict)sync.append(el('p','冲突文件：'+repo.changes.filter(unmerged).map(c=>c.path).join('、'),'sg-warning'));
+  else if(!onDev)sync.append(el('p',hasChanges||!repo.branch?'切换前请保存改动，并确保当前处于本地分支。':'切换会保留原分支，不合并其独有提交。','sg-warning'));
+  else if(!needsCheck&&diverged)summary(`远端 ${behind} 个新提交，本地 ${hasChanges?changes.length+' 个改动文件':ahead+' 个待推送提交'}。`);
+  else if(!needsCheck&&known&&hasChanges&&ahead)summary(`另有 ${ahead} 个本地提交待推送。`);
+  async function switchBranch(){
+     if(!await ask(`切换到 ${branch}？如果本地没有该分支，将从远程创建。\n旧分支会保留，代码不会自动合并。请先确认旧分支的工作已保存。`,'切换分支'))return;
      await api('/switch-dev',{directory:repo.directory,...expected(repo)});
      state.pushResult=null;state.pullResult=null;
      await inspect();
      message(`已切换到 ${branch}，可以同步最新代码。`);
-    },true)));
-  }else sync.append(el('p',`从远程 ${branch} 获取最新代码。同步和推送时都会重新核对，不只依赖当前显示的记录。`,'sg-muted'));
-  const pull=button(state.pulling?'正在同步…':'同步最新代码',async()=>{
-   if(!onDev)throw new Error(`请先切换到 ${branch}。`);
-   if(!confirm(`同步 ${branch}？不会提交或推送。\n先检查远程更新与本地改动能否合并；有冲突或本地又有改动则不写入。\n同步后请审查、自测。`))return;
-   const sid=options.getSessionId?.();noticeStatus='';state.pushResult=null;
+  }
+  async function pull(){
+    if(!onDev)throw new Error(`请先切换到 ${branch}。`);
+    if(!await ask(`同步 ${branch}？不会提交或推送。\n先检查远程更新与本地改动能否合并；有冲突或本地又有改动则不写入。\n同步后请审查、自测。`,'确认同步'))return;
+    const sid=options.getSessionId?.();noticeStatus='';state.pushResult=null;
+    drafts.delete(formKey);
    state.pulling=true;state.pullResult=null;render();
    try{
     const result=await api('/sync-dev',{directory:repo.directory,...expected(repo)});
-    state.pullResult={text:result.conflict?'同步检查发现冲突，未写回开发目录：'+result.files.join('、')+'。':result.needsAction?'检查已完成，未整合到开发目录：'+(result.message||result.reason||'当前状态无法安全写回，请先确认整合方案。'):`已同步 ${branch} 的最新代码，本地工作已保留。请先审查改动并自测。${afterPush}`,failed:Boolean(result.conflict||result.needsAction)};
+    if(result.ok!==true&&!result.conflict&&!result.needsAction)throw new Error('未收到有效同步结果。');
+    state.pullResult={text:result.conflict?'同步检查发现冲突，未写回开发目录：'+result.files.join('、')+'。':result.needsAction?'检查已完成，未整合到开发目录：'+(result.message||result.reason||'当前状态无法安全写回，请先确认整合方案。'):`已同步 ${branch}，请审查并自测。`,failed:Boolean(result.conflict||result.needsAction),conflict:!!result.conflict};
     await inspect();
-    if(!result.conflict&&!result.needsAction){
-     const fresh=state.repo;
-     state.pullResult.text=`已同步 ${branch} 的最新代码，本地工作已保留。`+((fresh.changes||[]).length?'请审查改动并自测，再提交推送。':fresh.comparisonKnown!==true?'远程对比状态还需核对。':fresh.ahead>0?'有本地提交待推送，请先审查并自测。':'没有待提交或待推送的内容。');
-    }
     if(result.conflict)await notifyConflict(result,sid);
    }catch(error){state.pullResult={text:'同步未确认完成：'+error.message,failed:true};}finally{state.pulling=false;}
-  });
-  pull.disabled=state.busy||!onDev;
-  sync.append(row(pull,button('刷新改动',inspect)));
-  if(state.pulling)loading(sync,`正在从 ${branch} 获取并检查最新代码…`);
-  else if(state.pullResult)sync.append(el('p',state.pullResult.text,state.pullResult.failed?'sg-error':'sg-success'));
-  code.append(grid(status,sync));
+  }
+  async function refresh(){
+   await inspect();drafts.delete(formKey);drafts.delete(conflictKey);noticeStatus='';
+   state.pushResult=null;state.pullResult=null;
+  }
+  code.append(sync);
+  if(!state.pulling&&!state.pushing&&result&&(!pushed||needsCheck)){
+   const feedback=el('p',result.text,result.failed?'sg-error':result.pending?'sg-warning':'sg-success');feedback.setAttribute('role','status');code.append(feedback);
+  }
 
-  const review=card('审查改动',el('p',changes.length?`提交包含全部 ${changes.length} 个改动文件，包括暂存和未跟踪文件。`:hasConflict?'请先解决本地冲突。':'没有待提交的文件。','sg-muted'));
+  const review=el('div',undefined,'sg-card sg-review');
   if(changes.length){
    const files=disclosure('changed-files');files.append(el('summary',`改动文件（${changes.length}）`));
     const list=el('ul');
@@ -595,55 +701,81 @@ export function mount(root,options={}){
    }
    files.append(list);review.append(files);
   }
-  if(!hasConflict)review.append(row(button('查看差异',async()=>{state.diff=await api('/diff',{directory:state.directory});})));
+  if(!hasConflict&&changes.length)review.append(row(button(state.diff?'收起差异':'查看差异',async()=>{state.diff=state.diff?null:await api('/diff',{directory:state.directory});})));
   if(noticeStatus)review.append(el('p',noticeStatus,'sg-warning'));
   if(state.diff&&!hasConflict){
    review.append(el('pre',state.diff.diff||'没有文本差异。请在编辑器中查看新文件和二进制文件。'));
    if(state.diff.truncated)review.append(el('p','差异已截断，请在编辑器查看完整内容。','sg-warning'));
   }
-  code.append(review);
-
-  const push=section('提交并推送','code');
-  const action=card('提交与推送',el('p','推送只更新团队仓库，不会自动部署。','sg-muted'));
-  const msg=input('提交说明，例如：完成请假审批页面');
-  if(hasChanges){
+  const action=el('div',undefined,'sg-card sg-push-action');
+  const msg=input('简述本次改动',undefined,draftKey);
+  if(composing){
    const label=el('label','提交说明');
    msg.setAttribute('aria-label','提交说明');
-   label.append(msg);action.append(label);
-  }else action.append(el('p',known&&ahead===0?'没有待提交或待推送的内容。':known?`将推送已有的 ${ahead} 个本地提交，不创建空提交。`:'远程状态还不确定。可先同步，也可在确认后核对并推送已有提交。','sg-muted'));
-  const submit=button(state.pushing?'正在提交…':hasChanges?`提交并推送到 ${branch}`:!known?'核对并推送现有提交':ahead>0?`推送 ${ahead} 个提交到 ${branch}`:'暂无待推送内容',async()=>{
+   label.append(msg);action.append(label,el('p',`包含全部 ${changes.length} 个文件（含暂存和未跟踪文件）。推送不会部署。`,'sg-muted'));
+  }
+  async function submit(){
    if(!onDev)throw new Error(`请先切换到 ${branch}。`);
    if(!canPush)throw new Error('当前没有可安全推送的内容，请刷新状态。');
    if(hasChanges&&!msg.value.trim())throw new Error('请填写提交说明。');
-   if(!confirm(`${hasChanges?'提交并推送改动':'核对并推送现有提交'}到 ${branch}？\n请先审查、自测。若合入远程更新，推送前会再次确认。\n推送不会部署。`))return;
+   if(!await ask(`${hasChanges?'提交全部 '+changes.length+' 个改动文件（含暂存和未跟踪文件）并推送':'推送 '+ahead+' 个已有提交'}到 ${branch}？\n请确认已审查并自测。若合入远程更新，推送前会再次确认。\n推送不会部署。`,'确认推送'))return;
    const sid=options.getSessionId?.();noticeStatus='';
-   state.pushing=true;state.pushResult=null;render();
+   state.pushing=true;state.pushResult=null;state.pullResult=null;render();
    try{
-    let result=await api('/push',{directory:repo.directory,...expected(repo),message:msg.value.trim()||'推送已保存的提交',confirmedSelfTest:true});
+     const description=hasChanges?msg.value.trim():'推送已保存的提交';
+     let result=await api('/push',{directory:repo.directory,...expected(repo),message:description,confirmedSelfTest:true});
     if(result.needsReview&&!result.conflict){
      state.pushResult={text:'已整合远程更新，尚未推送。正在刷新本地状态…',failed:false};
      await inspect();
      const merged=state.repo;
-     if(!disposed&&merged?.directory===repo.directory&&merged.branch===repo.branch&&merged.repository===repo.repository&&confirm(`已合入 ${branch} 的最新代码，尚未推送。\n如需审查或自测，请先取消；本地合并结果会保留。\n推送不会部署。`)){
-      result=await api('/push',{directory:merged.directory,...expected(merged),message:msg.value.trim()||'推送已保存的提交',confirmedSelfTest:true});
+      if(!disposed&&merged?.directory===repo.directory&&merged.branch===repo.branch&&merged.repository===repo.repository&&!merged.changes?.length&&await ask(`已合入 ${branch} 的最新代码，尚未推送。\n确认已审查并自测后继续推送？取消将保留本地合并结果。\n推送不会部署。`,'继续推送')){
+       result=await api('/push',{directory:merged.directory,...expected(merged),message:description,confirmedSelfTest:true});
      }
     }
-    state.pushResult={text:result.conflict?`整合最新 ${branch} 时发现冲突，未写回开发目录，也未推送：`+result.files.join('、')+'。':result.needsReview?`已整合远程更新，尚未推送。请先查看差异并自测，再推送。${afterPush}`:`已推送到共用 ${branch}。`,failed:Boolean(result.conflict)};
+     if(result.ok!==true&&!result.conflict&&!result.needsReview)throw new Error('未收到有效推送结果，请核对远程记录。');
+     drafts.delete(formKey);
+     if(!result.conflict&&!result.needsReview)drafts.delete(msg.sgDraftKey);
+    state.pushResult={text:result.conflict?`整合最新 ${branch} 时发现冲突，未写回开发目录，也未推送：`+result.files.join('、')+'。':result.needsReview?'已合入更新，尚未推送。请审查并自测。':`已推送到共用 ${branch}。`,failed:Boolean(result.conflict),conflict:!!result.conflict,pending:!!result.needsReview,pushed:!result.needsReview&&!result.conflict};
     try{await inspect();if(result.conflict)await notifyConflict(result,sid);}catch(error){state.pushResult={text:state.pushResult.text+' 刷新失败：'+error.message,failed:true};}
    }catch(error){state.pushResult={text:pushFailureMessage(error),failed:true};try{await inspect();}catch{}}finally{state.pushing=false;}
-  },hasChanges||known&&ahead>0);
-  submit.disabled=state.busy||!canPush;
-  action.append(row(submit));
-  if(state.pushing){
-   if(state.pushResult)action.append(el('p',state.pushResult.text,'sg-muted'));
-   loading(action,`正在核对 ${branch}…`);
-  }else if(state.pushResult)action.append(el('p',state.pushResult.text,state.pushResult.failed?'sg-error':'sg-success'));
-  if(state.pushResult&&!state.pushResult.failed&&!hasChanges&&known&&ahead===0&&oaAvailable()){
-   action.append(row(button('前往发布 dev',async()=>{activeView='remote';await refreshRemote();})));
   }
-  push.append(action);
+  const primary=(label,fn)=>{const control=button(label,fn,true);control.className+=' sg-sync-primary';return control;};
+  const tools=(...buttons)=>{const group=row(...buttons);group.className+=' sg-sync-tools';return group;};
+  const locked=hasConflict||result?.conflict||!onDev||needsCheck;
+  const ready=canPush&&!composing&&!locked;
+  const syncButton=(!locked&&!canPush&&!pushed?primary:button)(diverged?'检查并合并':'同步最新代码',pull);
+  syncButton.disabled ||= Boolean(locked||composing);
+  const pushButton=(ready?primary:button)(!hasChanges&&ahead?'推送代码':'提交并推送',()=>{
+   if(!ready)return;
+   if(hasChanges)drafts.set(formKey,'open');else return submit();
+  });
+  pushButton.disabled ||= !ready;
+  const reload=(needsCheck&&!result?.conflict||!onDev&&(hasChanges||!repo.branch)&&!hasConflict?primary:button)('刷新',refresh);
+  const bar=tools(syncButton,pushButton,reload);bar.className+=' sg-sync-bar';sync.append(bar);
+  if(state.pushing||state.pulling){
+   if(state.pushResult?.text)summary(state.pushResult.text);
+  }else if(hasConflict||result?.conflict){
+   if(drafts.has(conflictKey)){
+    code.append(card('处理冲突',el('p',hasConflict?'在编辑器中逐个解决冲突并保存，再检查文件状态。':'本次合并未写回。请与提交人核对冲突文件，处理后再同步。','sg-sync-detail')));
+    sync.append(tools(primary('重新检查',refresh)));
+   }else sync.append(tools(primary('处理冲突',()=>drafts.set(conflictKey,'open'))));
+  }else if(!onDev){
+   if(!hasChanges&&repo.branch)sync.append(tools(primary(`切换到 ${branch}`,switchBranch)));
+  }else if(needsCheck){
+   summary('请核对本地及远程记录，不要重复提交。');
+  }else if(composing){
+   action.append(tools(button('取消',()=>drafts.delete(formKey)),primary(`提交并推送到 ${branch}`,submit)));code.append(action);
+  }else if(pushed&&oaAvailable()){
+   sync.append(tools(primary('前往发布 dev',async()=>{activeView='remote';await refreshRemote();})));
+  }
+  if(changes.length||noticeStatus||state.diff)code.append(review);
  }
-state.directory=savedProject();
- render();void run(async()=>{await refreshStatus();await reconciliation;if(disposed)return;if(!updateResult)await checkUpdate();if(disposed||!state.directory)return;try{await inspect();}catch(error){if(!disposed)message('无法恢复上次项目，已保留路径，请检查目录或重新选择：'+error.message,true);}});
- return()=>{disposed=true;++loginGeneration;clearTimeout(timer);clearTimeout(cloneTimer);clearTimeout(remoteTimer);clearTimeout(preparationTimer);++preparationEpoch;root.replaceChildren();};
+function refreshLocal(){
+  if(activeView==='code'&&state.repo&&!state.busy&&!disposed)void run(inspect);
+ }
+ const hostWindow=root.ownerDocument?.defaultView;
+ hostWindow?.addEventListener('focus',refreshLocal);
+ state.directory=savedProject();
+ render();void run(async()=>{await refreshStatus();await reconciliation;if(disposed)return;if(!updateResult)await checkUpdate();if(disposed||!state.directory)return;try{await inspect();if(!viewChosen&&activeView==='project')activeView='code';}catch(error){if(!disposed)message('无法恢复上次项目，已保留路径，请检查目录或重新选择：'+error.message,true);}});
+ return()=>{disposed=true;hostWindow?.removeEventListener('focus',refreshLocal);confirmation.dispose();++loginGeneration;clearTimeout(timer);clearTimeout(cloneTimer);clearTimeout(remoteTimer);clearTimeout(preparationTimer);++preparationEpoch;root.replaceChildren();};
 }

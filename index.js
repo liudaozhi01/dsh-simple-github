@@ -49,7 +49,7 @@ export function apply(ctx, config = {}) {
     try {
       checkRequest(req, { port: ctx.webServer.port, csrfVerified: service.tokenMatches(req.headers['x-simple-git-token']) });
       const url = new URL(req.url, 'http://localhost');
-      const assets = { '/simple-github/schema-review-message.js': ['schema-review-message.js','text/javascript; charset=utf-8'], '/simple-github/error-feedback.js': ['error-feedback.js','text/javascript; charset=utf-8'], '/simple-github/auto-install.js': ['auto-install.js','text/javascript; charset=utf-8'], '/simple-github/panel.js': ['panel.js','text/javascript; charset=utf-8'], '/simple-github/panel.css': ['panel.css','text/css; charset=utf-8'] };
+      const assets = { '/simple-github/confirmation.js': ['confirmation.js','text/javascript; charset=utf-8'], '/simple-github/schema-review-message.js': ['schema-review-message.js','text/javascript; charset=utf-8'], '/simple-github/error-feedback.js': ['error-feedback.js','text/javascript; charset=utf-8'], '/simple-github/auto-install.js': ['auto-install.js','text/javascript; charset=utf-8'], '/simple-github/panel.js': ['panel.js','text/javascript; charset=utf-8'], '/simple-github/panel.css': ['panel.css','text/css; charset=utf-8'] };
       if (assets[url.pathname]) {
         if (req.method !== 'GET') throw new ApiError('GET required', 405);
         const [file, type] = assets[url.pathname]; const data = await readFileAsync(new URL(file, import.meta.url));

@@ -27,23 +27,31 @@ test('history preview cancellation, pinned pagination, explicit overwrite and pa
  return {ok:true,json:async()=>data};};
  try{
   const root=new Element('root');dispose=mount(root);await tick();const dir=all(root).find(n=>n.sgDraftKey==='project-directory');dir.value='/fixture';dir.onkeydown({key:'Enter',preventDefault(){}});await tick();
+  const nav=()=>all(root).find(n=>n.tagName==='nav');
+  assert.deepEqual(nav().children.map(n=>n.textContent),['代码同步','远程部署','操作记录']);
+  assert.equal(nav().children[0].attributes['aria-current'],'page');
+  for(const key of ['project','settings']){
+   const trigger=()=>all(root).find(n=>n.sgFocusKey==='nav-'+key);
+   trigger().onclick();assert.ok(all(root).some(n=>n.attributes['data-view']===key&&!n.hidden));
+   trigger().onclick();await tick();assert.equal(nav().children[0].attributes['aria-current'],'page');
+  }
   assert.ok(!calls.some(c=>c.url.endsWith('/source-history')));
-  find(root,'版本恢复').onclick();await tick();const sourceSection=all(root).find(n=>n.tagName==='section'&&n.children.some(c=>c.textContent==='历史源码恢复'));assert.equal(sourceSection.attributes['data-view'],'recovery');assert.equal(sourceSection.hidden,false);
-  find(root,'代码同步').onclick();assert.equal(all(root).find(n=>n.tagName==='section'&&n.children.some(c=>c.textContent==='历史源码恢复')).hidden,true);find(root,'版本恢复').onclick();
-  find(root,'读取历史提交').onclick();await tick();assert.ok(all(root).some(n=>n.textContent==='<script>not html</script>'));
-  const historyList=all(root).find(n=>n.sgDisclosureKey==='source-history-list');assert.equal(historyList.open,true);historyList.open=false;historyList.ontoggle();find(root,'代码同步').onclick();find(root,'版本恢复').onclick();assert.equal(all(root).find(n=>n.sgDisclosureKey==='source-history-list').open,false);all(root).find(n=>n.sgDisclosureKey==='source-history-list').open=true;all(root).find(n=>n.sgDisclosureKey==='source-history-list').ontoggle();
-  find(root,'下一页').onclick();await tick();assert.equal(calls.filter(c=>c.url.endsWith('/source-history')).at(-1).body.remoteHead,head);
-  previewFailure=true;find(root,'选择并预览恢复').onclick();await tick();assert.ok(all(root).some(n=>n.textContent.includes('旧预览错误')));
-  previewFailure=false;find(root,'选择并预览恢复').onclick();assert.ok(!all(root).some(n=>n.textContent.includes('旧预览错误')));await tick();const anchor=find(root,'恢复目标：'+target);assert.equal(anchor.scrolled,true);assert.equal(anchor.focused,true);assert.ok(all(root).indexOf(find(root,'确认恢复并覆盖本地'))<all(root).indexOf(find(root,'<script>not html</script>')));assert.ok(all(root).some(n=>n.textContent.includes('恢复预览已生成')));const preview=calls.find(c=>c.url.endsWith('/source-restore-preview'));assert.equal(preview.body.expectedFingerprint,'snap');assert.equal(preview.body.target,target);find(root,'本地受管文件覆盖清单（1 项）');find(root,'D  local-only.js');
+  find(root,'操作记录').onclick();await tick();const sourceSection=all(root).find(n=>n.tagName==='section'&&n.children.some(c=>c.textContent==='历史源码恢复'));assert.equal(sourceSection.attributes['data-view'],'recovery');assert.equal(sourceSection.hidden,false);
+  find(root,'代码同步').onclick();await tick();assert.ok(!all(root).some(n=>n.sgDisclosureKey==='source-restore-panel'));find(root,'操作记录').onclick();
+  const panel=all(root).find(n=>n.sgDisclosureKey==='source-restore-panel');assert.equal(panel.open,false);panel.open=true;panel.ontoggle();find(root,'读取历史提交').onclick();await tick();assert.ok(all(root).some(n=>n.textContent==='<script>not html</script>'));
+  const historyList=all(root).find(n=>n.sgDisclosureKey==='source-history-list');assert.equal(historyList.open,true);historyList.open=false;historyList.ontoggle();find(root,'代码同步').onclick();await tick();find(root,'操作记录').onclick();assert.equal(all(root).find(n=>n.sgDisclosureKey==='source-history-list').open,false);all(root).find(n=>n.sgDisclosureKey==='source-history-list').open=true;all(root).find(n=>n.sgDisclosureKey==='source-history-list').ontoggle();
+  find(root,'下一页').onclick();await tick();assert.deepEqual(calls.filter(c=>c.url.endsWith('/source-history')).map(c=>[c.body.page,c.body.pageSize]),[[1,5],[2,5]]);assert.equal(calls.filter(c=>c.url.endsWith('/source-history')).at(-1).body.remoteHead,head);
+  previewFailure=true;find(root,'预览此版本').onclick();await tick();assert.ok(all(root).some(n=>n.textContent.includes('旧预览错误')));
+  previewFailure=false;find(root,'预览此版本').onclick();assert.ok(!all(root).some(n=>n.textContent.includes('旧预览错误')));await tick();const anchor=find(root,'恢复目标：'+target);assert.equal(anchor.scrolled,true);assert.equal(anchor.focused,true);assert.ok(all(root).indexOf(find(root,'确认恢复并覆盖本地'))<all(root).indexOf(find(root,'<script>not html</script>')));assert.ok(all(root).some(n=>n.textContent.includes('预览已生成')));const preview=calls.find(c=>c.url.endsWith('/source-restore-preview'));assert.equal(preview.body.expectedFingerprint,'snap');assert.equal(preview.body.target,target);find(root,'本地覆盖清单（1 项）');find(root,'D  local-only.js');
   find(root,'确认恢复并覆盖本地').onclick();await tick();assert.ok(!calls.some(c=>c.url.endsWith('/source-restore')));
   find(root,'取消恢复').onclick();await tick();assert.ok(!all(root).some(n=>n.textContent==='确认恢复并覆盖本地'));
-  find(root,'选择并预览恢复').onclick();await tick();confirmed=true;find(root,'确认恢复并覆盖本地').onclick();await tick();
+  find(root,'预览此版本').onclick();await tick();confirmed=true;find(root,'确认恢复并覆盖本地').onclick();await tick();
   const execution=calls.find(c=>c.url.endsWith('/source-restore'));assert.deepEqual(execution.body,{directory:'/fixture',previewId:'preview',confirmedOverwrite:true});assert.equal(execution.headers['X-Simple-Git-Token'],'csrf');
-  assert.ok(all(root).some(n=>n.textContent.includes('远程 dev 与本地受管源码已恢复')));
-  partial=true;find(root,'读取历史提交').onclick();await tick();find(root,'选择并预览恢复').onclick();await tick();find(root,'确认恢复并覆盖本地').onclick();await tick();
-  assert.ok(all(root).some(n=>n.textContent.includes('本地并发变化')));assert.ok(!all(root).some(n=>n.textContent.includes('✓ 远程 dev 与本地受管源码已恢复')));
-  disconnected=true;find(root,'读取历史提交').onclick();await tick();find(root,'选择并预览恢复').onclick();await tick();find(root,'确认恢复并覆盖本地').onclick();await tick();
-  assert.ok(all(root).some(n=>n.textContent.includes('恢复结果未确认：connection lost')));assert.ok(!all(root).some(n=>n.textContent==='确认恢复并覆盖本地'));
+  assert.ok(all(root).some(n=>n.textContent.includes('远程 dev 和本地受管源码已恢复')));
+  partial=true;find(root,'读取历史提交').onclick();await tick();find(root,'预览此版本').onclick();await tick();find(root,'确认恢复并覆盖本地').onclick();await tick();
+  assert.ok(all(root).some(n=>n.textContent.includes('本地并发变化')));assert.ok(!all(root).some(n=>n.textContent.includes('远程 dev 和本地受管源码已恢复')));
+  disconnected=true;find(root,'读取历史提交').onclick();await tick();find(root,'预览此版本').onclick();await tick();find(root,'确认恢复并覆盖本地').onclick();await tick();
+  assert.ok(all(root).some(n=>n.textContent.includes('恢复结果未确认')&&n.textContent.includes('connection lost')));assert.ok(!all(root).some(n=>n.textContent==='确认恢复并覆盖本地'));
   assert.ok(!calls.some(c=>/\/(push|sync-dev|docker-start)$/.test(c.url)));
  }finally{dispose?.();Object.assign(globalThis,old);}
 });
