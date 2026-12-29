@@ -82,7 +82,6 @@ export function mount(root,options={}){
    if(view===activeView){if(view==='project'&&!state.repo)return;view=lastWorkspace;}
   }else lastWorkspace=view;
   activeView=view;clearTimeout(remoteTimer);render();
-  if(view==='code')refreshLocal();
   if(['remote','recovery'].includes(view)&&oaAvailable()&&(remoteLoaded||remoteFailures))void refreshRemote();
  }
  function navButton(view,label,cls){
@@ -98,7 +97,7 @@ export function mount(root,options={}){
   if(state.repo?.branch)status.append(el('span',state.repo.branch,'sg-branch'));
   const settings=navButton('settings','设置','sg-settings-button');
   settings.setAttribute('aria-label','设置');
-  status.append(el('span',state.user?.name||state.user?.login||'未登录','sg-account'),settings);
+   status.append(el('span',state.authError?'登录状态待核验':state.user?.name||state.user?.login||'未登录','sg-account'),settings);
   const nav=el('nav',undefined,'sg-nav');nav.setAttribute('aria-label','协作功能');
   for(const [view,label] of Object.entries(viewNames)){
    if(view==='remote'&&!oaAvailable()||view==='recovery'&&!oaAvailable()&&!canRestoreSource())continue;
@@ -183,7 +182,7 @@ export function mount(root,options={}){
  }
  async function inspect(){if(!state.directory.trim())throw new Error('请先填写项目文件夹的绝对路径。');state.repo=await api('/inspect',{directory:state.directory});state.directory=state.repo.directory;rememberProject(state.directory);state.diff=null;}
 
-  async function refreshStatus(generation){const s=await api('/status');if(disposed||(typeof generation==='number'&&generation!==loginGeneration))return;Object.assign(state,{user:s.user,csrfToken:s.csrfToken,ghAvailable:s.ghAvailable,platformInfo:s.environment,project:s.project,githubAdministrator:s.githubAdministrator===true,oaDeploymentAvailable:s.oaDeploymentAvailable!==false});}
+  async function refreshStatus(generation){const s=await api('/status');if(disposed||(typeof generation==='number'&&generation!==loginGeneration))return;Object.assign(state,{user:s.user,authError:s.authError||null,csrfToken:s.csrfToken,ghAvailable:s.ghAvailable,platformInfo:s.environment,project:s.project,githubAdministrator:s.githubAdministrator===true,oaDeploymentAvailable:s.oaDeploymentAvailable!==false});}
  async function pollClone(id){
   try{const result=await api('/clone-status',{id});if(disposed)return;state.clone=result;
    if(result.state==='success'){state.directory=result.directory;resetProject();await inspect();if(disposed)return;activeView=lastWorkspace='code';message('克隆完成，项目已打开。');render();return;}
@@ -192,14 +191,15 @@ export function mount(root,options={}){
   }catch(e){if(disposed)return;message('暂时无法读取克隆状态，正在重试：'+e.message,true);cloneTimer=setTimeout(()=>pollClone(id),2000);}
  }
  async function pollLogin(id,generation){
-  try{const s=await api('/login?id='+encodeURIComponent(id));if(disposed||generation!==loginGeneration)return;const changed=JSON.stringify(state.login)!==JSON.stringify(s);state.login=s;if(s.state==='success'){await refreshStatus(generation);if(disposed||generation!==loginGeneration)return;state.login=null;message('已登录 GitHub。');render();return;}if(s.state==='error'){message(s.error||'登录失败，请重试。',true);render();return;}if(changed&&!state.busy)render();timer=setTimeout(()=>pollLogin(id,generation),2000);}catch(e){if(!disposed&&generation===loginGeneration){message('暂时无法读取授权状态，正在重试：'+e.message,true);timer=setTimeout(()=>pollLogin(id,generation),4000);}}
+  try{const s=await api('/login?id='+encodeURIComponent(id));if(disposed||generation!==loginGeneration)return;const changed=JSON.stringify(state.login)!==JSON.stringify(s);state.login=s;if(s.state==='success'){await refreshStatus(generation);if(disposed||generation!==loginGeneration)return;state.login=null;message(state.authError||(!state.user?'授权流程已结束，但尚未确认有效账号，请检查登录状态。':'已登录 GitHub。'),!!state.authError||!state.user);render();return;}if(s.state==='error'){message(s.error||'登录失败，请重试。',true);render();return;}if(changed&&!state.busy)render();timer=setTimeout(()=>pollLogin(id,generation),2000);}catch(e){if(!disposed&&generation===loginGeneration){message('暂时无法读取授权状态，正在重试：'+e.message,true);timer=setTimeout(()=>pollLogin(id,generation),4000);}}
  }
  function render(){
   if(disposed)return;if(!oaAvailable()&&(activeView==='remote'||activeView==='recovery'&&!canRestoreSource()))activeView='code';const focused=app.contains(document.activeElement)?document.activeElement:null;const keyboardNodes=focused?focusableNodes():[],focusKey=focused?focusIdentity(focused):null,focusIndex=focused?keyboardNodes.filter(n=>focusIdentity(n)===focusKey).indexOf(focused):-1,selection=focused&&typeof focused.selectionStart==='number'?[focused.selectionStart,focused.selectionEnd]:null;for(const node of app.querySelectorAll?.('details')||[]){if(node.sgDisclosureKey)disclosureState.set(node.sgDisclosureKey,node.open);}app.replaceChildren();renderHeader();settingsGrid=grid();settingsGrid.className+=' sg-settings-grid';settingsGrid.hidden=activeView!=='settings';app.append(settingsGrid);
   const host=state.platformInfo,isWindows=host?.isWindows===true,isMac=host?.platform==='darwin';
   const account=section('GitHub 账号','settings');
   account.append(row(fact('运行系统',host?.label||'未检测')));
-  if(state.user){account.append(row(el('strong','已登录：'+(state.user.name?state.user.name+'（@'+state.user.login+'）':state.user.login)),button('刷新',refreshStatus),button('退出登录',async()=>{if(!await ask('退出本机 GitHub CLI？\n其他使用 gh 的工具也会退出此账号。'))return;++loginGeneration;clearTimeout(timer);await api('/logout',{});await refreshStatus();message('已退出登录。');})));}
+   if(state.authError){account.append(el('p',state.authError,'sg-error'),button('检查登录状态',refreshStatus));}
+   else if(state.user){account.append(row(el('strong','已登录：'+(state.user.name?state.user.name+'（@'+state.user.login+'）':state.user.login)),button('刷新',refreshStatus),button('退出登录',async()=>{if(!await ask('退出本机 GitHub CLI？\n其他使用 gh 的工具也会退出此账号。'))return;++loginGeneration;clearTimeout(timer);await api('/logout',{});await refreshStatus();message('已退出登录。');})));}
   else{
    account.append(el('p','通过 GitHub 网页登录。'));
    if(state.ghAvailable===false){const install=isWindows?'请在 PowerShell 或终端运行 winget install --id GitHub.cli --exact。':isMac?'请在终端运行 brew install gh。':'请安装适合 DSH 宿主系统的官方 GitHub CLI（gh）。';account.append(el('p','未找到 GitHub CLI。'+install+'安装后重启 DSH。','sg-error'));}
@@ -648,8 +648,8 @@ export function mount(root,options={}){
   const formKey='form:'+draftKey,conflictKey='conflict:'+draftKey;
   const result=state.pushResult||state.pullResult;
   const needsCheck=!!result?.failed,diverged=known&&behind>0&&(ahead>0||hasChanges);
-  const canPush=onDev&&!hasConflict&&!needsCheck&&known&&behind===0&&(hasChanges||ahead>0);
-  const composing=canPush&&hasChanges&&drafts.has(formKey);
+   const canPush=onDev&&!hasConflict&&!needsCheck&&known&&behind===0;
+   const composing=canPush&&drafts.has(formKey);
   const pushed=onDev&&state.pushResult?.pushed&&!needsCheck&&known&&!hasChanges&&!ahead&&!behind;
   code.className+=' sg-code-home';
   const headline=state.pushing?'正在推送…':state.pulling?'正在同步…':hasConflict?'有未解决的冲突':!onDev?`当前不在 ${branch} 分支`:needsCheck?(result.conflict?'合并出现冲突':state.pushResult?'推送需核对':'同步需核对'):!known?'远程状态待核对':diverged?'本地和远端都有更新':behind?`${behind} 个提交待同步`:hasChanges?`${changes.length} 个文件待提交`:ahead?`${ahead} 个提交待推送`:pushed?`已推送到 ${branch}`:state.pullResult?'同步完成':'本地与远端记录一致';
@@ -712,17 +712,17 @@ export function mount(root,options={}){
   if(composing){
    const label=el('label','提交说明');
    msg.setAttribute('aria-label','提交说明');
-   label.append(msg);action.append(label,el('p',`包含全部 ${changes.length} 个文件（含暂存和未跟踪文件）。推送不会部署。`,'sg-muted'));
+    label.append(msg);action.append(label,el('p',hasChanges?`包含全部 ${changes.length} 个文件（含暂存和未跟踪文件）。推送不会部署。`:'没有文件改动，将推送当前分支，不创建空提交；提交说明不会改写已有提交。推送不会部署。','sg-muted'));
   }
   async function submit(){
    if(!onDev)throw new Error(`请先切换到 ${branch}。`);
-   if(!canPush)throw new Error('当前没有可安全推送的内容，请刷新状态。');
-   if(hasChanges&&!msg.value.trim())throw new Error('请填写提交说明。');
-   if(!await ask(`${hasChanges?'提交全部 '+changes.length+' 个改动文件（含暂存和未跟踪文件）并推送':'推送 '+ahead+' 个已有提交'}到 ${branch}？\n请确认已审查并自测。若合入远程更新，推送前会再次确认。\n推送不会部署。`,'确认推送'))return;
+    if(!canPush)throw new Error('当前状态不能安全推送，请刷新状态并检查分支或冲突。');
+    if(!msg.value.trim())throw new Error('请填写提交说明。');
+    if(!await ask(`${hasChanges?'提交全部 '+changes.length+' 个改动文件（含暂存和未跟踪文件）并推送':ahead?'推送 '+ahead+' 个已有提交':'本地没有文件改动，将核对远程并推送当前分支，不创建空提交。\n继续推送'}到 ${branch}？\n请确认已审查并自测。若合入远程更新，推送前会再次确认。\n推送不会部署。`,'确认推送'))return;
    const sid=options.getSessionId?.();noticeStatus='';
    state.pushing=true;state.pushResult=null;state.pullResult=null;render();
    try{
-     const description=hasChanges?msg.value.trim():'推送已保存的提交';
+      const description=msg.value.trim();
      let result=await api('/push',{directory:repo.directory,...expected(repo),message:description,confirmedSelfTest:true});
     if(result.needsReview&&!result.conflict){
      state.pushResult={text:'已整合远程更新，尚未推送。正在刷新本地状态…',failed:false};
@@ -745,9 +745,9 @@ export function mount(root,options={}){
   const ready=canPush&&!composing&&!locked;
   const syncButton=(!locked&&!canPush&&!pushed?primary:button)(diverged?'检查并合并':'同步最新代码',pull);
   syncButton.disabled ||= Boolean(locked||composing);
-  const pushButton=(ready?primary:button)(!hasChanges&&ahead?'推送代码':'提交并推送',()=>{
+   const pushButton=(ready?primary:button)('提交并推送',()=>{
    if(!ready)return;
-   if(hasChanges)drafts.set(formKey,'open');else return submit();
+    drafts.set(formKey,'open');
   });
   pushButton.disabled ||= !ready;
   const reload=(needsCheck&&!result?.conflict||!onDev&&(hasChanges||!repo.branch)&&!hasConflict?primary:button)('刷新',refresh);
@@ -765,17 +765,10 @@ export function mount(root,options={}){
    summary('请核对本地及远程记录，不要重复提交。');
   }else if(composing){
    action.append(tools(button('取消',()=>drafts.delete(formKey)),primary(`提交并推送到 ${branch}`,submit)));code.append(action);
-  }else if(pushed&&oaAvailable()){
-   sync.append(tools(primary('前往发布 dev',async()=>{activeView='remote';await refreshRemote();})));
   }
   if(changes.length||noticeStatus||state.diff)code.append(review);
  }
-function refreshLocal(){
-  if(activeView==='code'&&state.repo&&!state.busy&&!disposed)void run(inspect);
- }
- const hostWindow=root.ownerDocument?.defaultView;
- hostWindow?.addEventListener('focus',refreshLocal);
  state.directory=savedProject();
  render();void run(async()=>{await refreshStatus();await reconciliation;if(disposed)return;if(!updateResult)await checkUpdate();if(disposed||!state.directory)return;try{await inspect();if(!viewChosen&&activeView==='project')activeView='code';}catch(error){if(!disposed)message('无法恢复上次项目，已保留路径，请检查目录或重新选择：'+error.message,true);}});
- return()=>{disposed=true;hostWindow?.removeEventListener('focus',refreshLocal);confirmation.dispose();++loginGeneration;clearTimeout(timer);clearTimeout(cloneTimer);clearTimeout(remoteTimer);clearTimeout(preparationTimer);++preparationEpoch;root.replaceChildren();};
+  return()=>{disposed=true;confirmation.dispose();++loginGeneration;clearTimeout(timer);clearTimeout(cloneTimer);clearTimeout(remoteTimer);clearTimeout(preparationTimer);++preparationEpoch;root.replaceChildren();};
 }

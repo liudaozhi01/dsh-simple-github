@@ -134,7 +134,24 @@ export function createService({ ghPath, env = process.env, command = runCommand,
   async function gh(args, options = {}) { return command(await executable(), args, { env: cleanEnv, ...options }); }
   async function git(directory, args, options = {}) { return command('git', ['--no-optional-locks', '-C', directory, ...args], { env: cleanEnv, ...options }); }
   const out = async (dir, args) => (await git(dir, args)).stdout.trim();
-  async function user() { try { const data = JSON.parse((await gh(['api', 'user', '--hostname', 'github.com'])).stdout); return { login: text(data.login, 'GitHub login', 100), name: typeof data.name === 'string' ? data.name.trim().slice(0, 200) : '', avatarUrl: /^https:\/\/avatars\.githubusercontent\.com\//.test(data.avatar_url) ? data.avatar_url : '' }; } catch { return null; } }
+  async function user() {
+    let response;
+    try { response = await gh(['api', 'user', '--hostname', 'github.com']); }
+    catch (error) {
+      // Only explicit authentication failures mean logged out. A failed identity
+      // lookup must never authorize a write or be mistaken for missing credentials.
+      const detail = String(error?.message || '');
+      if (/HTTP 401\b|\(HTTP 401\)|To get started with GitHub CLI, please run:|not logged into any GitHub hosts/i.test(detail)) return null;
+      if (/timeout|timed out|TLS|SSL|x509|certificate|connection|connect|network|proxy|dial tcp|lookup|no such host|EOF|resolve host/i.test(detail)) {
+        throw new ApiError('无法连接 GitHub，暂时不能核验登录状态。请检查网络、代理或 VPN 后重新检查；这不表示账号已退出。', 503);
+      }
+      throw new ApiError('GitHub 登录状态核验失败，不能确认当前账号。请稍后重新检查；本次操作已停止，未绕过身份校验。', 503);
+    }
+    try {
+      const data = JSON.parse(response.stdout);
+      return { login: text(data.login, 'GitHub login', 100), name: typeof data.name === 'string' ? data.name.trim().slice(0, 200) : '', avatarUrl: /^https:\/\/avatars\.githubusercontent\.com\//.test(data.avatar_url) ? data.avatar_url : '' };
+    } catch { throw new ApiError('GitHub 返回的账号信息无效，暂时不能核验登录状态。请稍后重新检查。', 502); }
+  }
   async function root(value) {
     text(value, 'directory'); if (!isAbsolute(value)) throw new ApiError('Directory must be absolute');
     const directory = await realpath(value); if (!(await stat(directory)).isDirectory()) throw new ApiError('Directory does not exist');
@@ -599,7 +616,7 @@ export function createService({ ghPath, env = process.env, command = runCommand,
     if ((name.startsWith('deploy-') || name === 'docker-remote-source') && (repository.toLowerCase() !== FIXED_REPOSITORY.toLowerCase() || branch !== 'dev')) throw new ApiError('当前项目未配置发布适配，禁止使用 OA 专属发布入口', 409);
     if (name.startsWith('deploy-')) return deployment.route(name, body);
     switch (name) {
-      case 'status': { let available = true; try { await executable(); } catch { available = false; } return { ok: true, user: available ? await user() : null, ghAvailable: available, csrfToken, defaultDirectory, project:{repository,branch}, environment:platformInfo(platform) }; }
+      case 'status': { let available = true; try { await executable(); } catch { available = false; } let account = null, authError = null; if (available) { try { account = await user(); } catch (error) { authError = error.message; } } return { ok: true, user: account, authError, ghAvailable: available, csrfToken, defaultDirectory, project:{repository,branch}, environment:platformInfo(platform) }; }
       case 'docker-remote-source': {
         if (!body || typeof body !== 'object' || Array.isArray(body) || Reflect.ownKeys(body).length) throw new ApiError('Remote source accepts no local directory or revision');
         const data = JSON.parse((await gh(['api','repos/ssal-team/XiAN-OA/git/ref/heads/dev','--hostname','github.com'])).stdout);
